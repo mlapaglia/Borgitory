@@ -6,7 +6,9 @@ import asyncio
 import logging
 import re
 import inspect
-from typing import Dict, List, Optional, Callable, TYPE_CHECKING
+import signal
+import sys
+from typing import Dict, List, Optional, Callable, Set, TYPE_CHECKING
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from borgitory.constants.retention import RetentionFieldHandler
@@ -30,6 +32,8 @@ class JobExecutor:
         command_executor: CommandExecutorProtocol,
     ) -> None:
         self.command_executor = command_executor
+        # Processes started here that may still be running, so a shutdown can stop them
+        self._running_processes: Set[asyncio.subprocess.Process] = set()
         self.progress_pattern = re.compile(
             r"(?P<original_size>\d+)\s+(?P<compressed_size>\d+)\s+(?P<deduplicated_size>\d+)\s+"
             r"(?P<nfiles>\d+)\s+(?P<path>.*)"
@@ -55,6 +59,8 @@ class JobExecutor:
             )
 
             logger.info(f"Process started with PID: {process.pid}")
+            self._forget_finished_processes()
+            self._running_processes.add(process)
             return process
 
         except Exception as e:
@@ -92,6 +98,7 @@ class JobExecutor:
                             progress_callback(progress_info)
 
             return_code = await process.wait()
+            self._running_processes.discard(process)
 
             return ProcessResult(
                 return_code=return_code, stdout=stdout_data, stderr=stderr_data
@@ -103,6 +110,57 @@ class JobExecutor:
             return ProcessResult(
                 return_code=-1, stdout=stdout_data, stderr=stderr_data, error=error_msg
             )
+
+    def _forget_finished_processes(self) -> None:
+        self._running_processes = {
+            p for p in self._running_processes if p.returncode is None
+        }
+
+    async def interrupt_running_processes(self, timeout: float = 30.0) -> int:
+        """Interrupt every running process started by this executor and wait for them to exit.
+
+        Processes get SIGINT, the same as Ctrl-C: borg then writes a checkpoint
+        (for create) and releases its repository lock before exiting. Processes
+        still running after the timeout are killed.
+
+        Returns:
+            Number of processes that were interrupted
+        """
+        self._forget_finished_processes()
+        processes = list(self._running_processes)
+        if not processes:
+            return 0
+
+        logger.info(f"Interrupting {len(processes)} running process(es)")
+        for process in processes:
+            try:
+                if sys.platform == "win32":
+                    # Windows cannot deliver SIGINT to a child process
+                    process.terminate()
+                else:
+                    process.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            except Exception as e:
+                logger.warning(f"Failed to interrupt process {process.pid}: {e}")
+
+        _, still_running = await asyncio.wait(
+            [asyncio.ensure_future(p.wait()) for p in processes], timeout=timeout
+        )
+        if still_running:
+            logger.warning(
+                f"{len(still_running)} process(es) did not exit within {timeout:.0f}s, killing"
+            )
+            for process in processes:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+            await asyncio.wait(still_running, timeout=5)
+
+        self._forget_finished_processes()
+        return len(processes)
 
     def parse_progress_line(self, line: str) -> Dict[str, object]:
         """Parse Borg output line for progress information"""

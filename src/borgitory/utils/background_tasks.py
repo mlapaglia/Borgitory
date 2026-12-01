@@ -45,6 +45,12 @@ class BackgroundTaskSet:
     def __len__(self) -> int:
         return len(self._tasks)
 
+    async def wait_all(self, timeout: float) -> None:
+        """Wait (bounded) for all pending tasks to finish, without cancelling them."""
+        pending = [t for t in self._tasks if not t.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
+
     async def cancel_all(self, timeout: float = 10.0) -> None:
         """Cancel all pending tasks and wait (bounded) for them to finish."""
         pending = [t for t in self._tasks if not t.done()]

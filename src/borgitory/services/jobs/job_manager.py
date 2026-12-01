@@ -56,8 +56,64 @@ TERMINAL_JOB_STATUSES = frozenset(
         JobStatusEnum.FAILED,
         JobStatusEnum.CANCELLED,
         JobStatusEnum.STOPPED,
+        JobStatusEnum.PAUSED,
     }
 )
+ACTIVE_JOB_STATUSES = frozenset(
+    {JobStatusEnum.PENDING, JobStatusEnum.QUEUED, JobStatusEnum.RUNNING}
+)
+ACTIVE_TASK_STATUSES = frozenset(
+    {TaskStatusEnum.PENDING, TaskStatusEnum.QUEUED, TaskStatusEnum.RUNNING}
+)
+# Tasks that do the job's actual work; pre-job hooks run again before these on resume
+WORK_TASK_TYPES = frozenset(
+    {
+        TaskTypeEnum.BACKUP,
+        TaskTypeEnum.PRUNE,
+        TaskTypeEnum.COMPACT,
+        TaskTypeEnum.CHECK,
+        TaskTypeEnum.CLOUD_SYNC,
+    }
+)
+# How long paused jobs get to record how their interrupted task ended
+PAUSED_JOB_SETTLE_TIMEOUT = 5.0
+PAUSED_TASK_MESSAGE = "Interrupted by application shutdown; the job resumes on restart"
+
+
+def _remaining_task_definitions(job: BorgJob) -> Optional[List[Dict[str, object]]]:
+    """Definitions of the tasks a job paused by a shutdown still has to run.
+
+    That is every task that has not finished, preceded by the job's pre-job hooks
+    when real work remains, so whatever they prepare (a database dump, a stopped
+    service) is prepared again. None when the job cannot be resumed: it was not
+    built from task definitions, a task already failed (resuming would hide the
+    failure), or nothing is left to run.
+    """
+    if not job.task_definitions or len(job.task_definitions) != len(job.tasks):
+        return None
+    if any(task.status == TaskStatusEnum.FAILED for task in job.tasks):
+        return None
+
+    remaining = [
+        index
+        for index, task in enumerate(job.tasks)
+        if task.status in ACTIVE_TASK_STATUSES
+    ]
+    if not remaining:
+        return None
+
+    work_remains = any(job.tasks[i].task_type in WORK_TASK_TYPES for i in remaining)
+    selected = [
+        index
+        for index, task in enumerate(job.tasks)
+        if index in remaining
+        or (
+            work_remains
+            and task.task_type == TaskTypeEnum.HOOK
+            and task.parameters.get("hook_type") == "pre"
+        )
+    ]
+    return [job.task_definitions[index] for index in selected]
 
 
 def _check_config_id_of(task_definitions: List[TaskDefinition]) -> Optional[int]:
@@ -367,6 +423,7 @@ class JobManager:
             repository_id=repository.id,
             schedule=schedule,
             cloud_sync_config_id=cloud_sync_config_id,
+            task_definitions=[task_def.to_dict() for task_def in task_definitions],
         )
         self._evict_finished_jobs()
         self.jobs[job_id] = job
@@ -406,6 +463,8 @@ class JobManager:
 
     async def _execute_composite_job(self, job: BorgJob) -> None:
         """Execute a composite job with multiple sequential tasks"""
+        if self._is_paused(job):
+            return
         job.status = JobStatusEnum.RUNNING
 
         # Update job status in database
@@ -423,6 +482,10 @@ class JobManager:
 
         try:
             for task_index, task in enumerate(job.tasks):
+                if self._is_paused(job):
+                    await self._save_paused_job_tasks(job)
+                    return
+
                 job.current_task_index = task_index
 
                 # Skip tasks that were already marked as skipped due to earlier failures
@@ -448,6 +511,10 @@ class JobManager:
                 # Execute the task based on its type using the appropriate executor
                 try:
                     await self._execute_task_with_executor(job, task, task_index)
+
+                    if self._is_paused(job):
+                        await self._save_paused_job_tasks(job, task)
+                        return
 
                     # Task status, return_code, and completed_at are already set by the individual task methods
                     # Just ensure completed_at is set if not already
@@ -538,6 +605,10 @@ class JobManager:
                                     )
 
                 except Exception as e:
+                    if self._is_paused(job):
+                        await self._save_paused_job_tasks(job, task)
+                        return
+
                     task.status = TaskStatusEnum.FAILED
                     task.error = str(e)
                     task.completed_at = now_utc()
@@ -600,6 +671,10 @@ class JobManager:
                                     f"Failed to update tasks in database after critical exception: {db_e}"
                                 )
 
+            if self._is_paused(job):
+                await self._save_paused_job_tasks(job)
+                return
+
             failed_tasks = [t for t in job.tasks if t.status == TaskStatusEnum.FAILED]
             completed_tasks = [
                 t for t in job.tasks if t.status == TaskStatusEnum.COMPLETED
@@ -660,6 +735,32 @@ class JobManager:
             self.event_broadcaster.broadcast_event(
                 EventType.JOB_FAILED, job_id=job.id, data={"error": str(e)}
             )
+
+    @staticmethod
+    def _is_paused(job: BorgJob) -> bool:
+        """Whether a shutdown paused the job. A function, not an inline check, since
+        the status changes from outside while the job's coroutine is suspended."""
+        return job.status == JobStatusEnum.PAUSED
+
+    async def _save_paused_job_tasks(
+        self, job: BorgJob, interrupted_task: Optional[BorgJobTask] = None
+    ) -> None:
+        """Record the tasks of a job a shutdown paused; the job's own status is
+        already saved as paused."""
+        if (
+            interrupted_task is not None
+            and interrupted_task.status != TaskStatusEnum.COMPLETED
+        ):
+            interrupted_task.status = TaskStatusEnum.STOPPED
+            interrupted_task.error = PAUSED_TASK_MESSAGE
+            interrupted_task.completed_at = now_utc()
+            interrupted_task.output_lines.append(PAUSED_TASK_MESSAGE)
+
+        if self.database_manager:
+            try:
+                await self.database_manager.save_job_tasks(job.id, job.tasks)
+            except Exception as e:
+                logger.error(f"Failed to save tasks of paused job {job.id}: {e}")
 
     async def _execute_task_with_executor(
         self, job: BorgJob, task: BorgJobTask, task_index: int
@@ -1044,15 +1145,52 @@ class JobManager:
         async for event in self.event_broadcaster.stream_all_events():
             yield event
 
+    async def _pause_active_jobs(self) -> None:
+        """Pause every active job so it resumes on the next startup.
+
+        The pause (and the tasks left to run) is saved first, so it survives
+        even if the process is killed before its borg processes exit. Running
+        processes are then interrupted: borg checkpoints and releases the
+        repository lock, so the next start does not find the repository locked.
+        """
+        active_jobs = [
+            job for job in self.jobs.values() if job.status in ACTIVE_JOB_STATUSES
+        ]
+        if not active_jobs:
+            return
+
+        logger.info(f"Pausing {len(active_jobs)} active job(s) for shutdown")
+        for job in active_jobs:
+            resume_tasks = _remaining_task_definitions(job)
+            job.status = JobStatusEnum.PAUSED
+            if self.database_manager:
+                try:
+                    await self.database_manager.mark_job_paused(job.id, resume_tasks)
+                except Exception as e:
+                    logger.error(f"Failed to save pause of job {job.id}: {e}")
+            logger.info(
+                f"Paused job {job.id}: "
+                + (
+                    f"{len(resume_tasks)} task(s) will resume on restart"
+                    if resume_tasks
+                    else "it cannot be resumed"
+                )
+            )
+
+        await self.executor.interrupt_running_processes(
+            timeout=self.config.shutdown_timeout
+        )
+        await self._job_tasks.wait_all(timeout=PAUSED_JOB_SETTLE_TIMEOUT)
+
     async def shutdown(self) -> None:
-        """Shutdown the job manager"""
+        """Shutdown the job manager, pausing active jobs so they resume on restart"""
         self._shutdown_requested = True
         logger.info("Shutting down job manager...")
 
-        # Cancel all running jobs
-        for job_id, job in list(self.jobs.items()):
-            if job.status in ["running", "queued"]:
-                await self.cancel_job(job_id)
+        try:
+            await self._pause_active_jobs()
+        except Exception as e:
+            logger.error(f"Failed to pause active jobs: {e}")
 
         # Stop job coroutines that are still running (composite jobs, etc.)
         await self._job_tasks.cancel_all()

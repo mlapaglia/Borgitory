@@ -40,6 +40,7 @@ Borgitory is a comprehensive web-based management interface for BorgBackup repos
      -v /path/to/borg/repos:/repos \
      --cap-add SYS_ADMIN \
      --device /dev/fuse \
+     --stop-timeout 60 \
      --name borgitory \
      mlapaglia/borgitory:latest
    ```
@@ -62,6 +63,7 @@ Borgitory is a comprehensive web-based management interface for BorgBackup repos
        devices:
          - /dev/fuse # borg uses FUSE to mount archives
        restart: unless-stopped
+       stop_grace_period: 1m # time for running backups to pause cleanly on stop
    ```
 
    ```bash
@@ -115,6 +117,14 @@ borgitory serve --host 0.0.0.0 --port 8000
 Borgitory rejects cross-site `POST`/`PUT`/`PATCH`/`DELETE` requests (CSRF protection), and throttles repeated failed logins per client IP.
 
 The container exposes an unauthenticated `GET /health` endpoint for health checks; the image's `HEALTHCHECK` uses it.
+
+### Stopping and restarting
+
+If Borgitory stops while a job is running (a container stop, restart, or image update), the job is paused: the running borg process is interrupted so it can save a checkpoint and release its repository lock, and the tasks left to run are recorded. On the next start, Borgitory releases any lock the job left behind and resumes it as a new job that runs the remaining tasks (and the pre-job hooks again, if the job still has work to do). A resumed backup reuses the data the checkpoint already saved, so it does not start over.
+
+Docker gives a container 10 seconds to stop before killing it, which may not be enough for borg to save a checkpoint, especially to a remote repository. Give it more time with `stop_grace_period` in Compose or `--stop-timeout` with `docker run` (one minute is plenty). If the container is killed anyway, the job still resumes on the next start, from the last checkpoint borg saved.
+
+A job that already had a failed task, or that was interrupted by a crash rather than a stop, is not resumed; it is marked as failed and its repository lock is released.
 
 ### Development with Docker
 

@@ -6,6 +6,7 @@ from typing import Protocol, Dict, List, Optional, AsyncGenerator, TYPE_CHECKING
 from datetime import datetime
 from dataclasses import dataclass, field
 import asyncio
+import json
 import uuid
 from borgitory.custom_types import ConfigDict
 from borgitory.services.jobs.job_models import BorgJob, TaskTypeEnum
@@ -28,6 +29,35 @@ class TaskDefinition:
     priority: Optional[int] = None
     timeout: Optional[int] = None
     retry_count: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, object]:
+        """JSON-serializable form, for storing the definition in the database."""
+        serialized: Dict[str, object] = json.loads(
+            json.dumps(
+                {
+                    "type": TaskTypeEnum(self.type).value,
+                    "name": self.name,
+                    "parameters": self.parameters,
+                    "priority": self.priority,
+                    "timeout": self.timeout,
+                    "retry_count": self.retry_count,
+                },
+                default=str,
+            )
+        )
+        return serialized
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "TaskDefinition":
+        """Rebuild a definition stored with to_dict."""
+        return cls(
+            type=TaskTypeEnum(data["type"]),
+            name=str(data["name"]),
+            parameters=dict(data.get("parameters") or {}),
+            priority=data.get("priority"),
+            timeout=data.get("timeout"),
+            retry_count=data.get("retry_count"),
+        )
 
 
 if TYPE_CHECKING:

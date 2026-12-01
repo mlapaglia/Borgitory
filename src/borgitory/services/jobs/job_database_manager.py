@@ -124,6 +124,35 @@ class JobDatabaseManager(JobDatabaseManagerProtocol):
             logger.error(f"Failed to update job status: {e}")
             return False
 
+    async def mark_job_paused(
+        self,
+        job_id: uuid.UUID,
+        resume_tasks: Optional[List[Dict[str, object]]],
+    ) -> bool:
+        """Mark a job paused by a shutdown, with the task definitions to resume
+        on startup (None when the job cannot be resumed)."""
+        try:
+            from borgitory.models.database import Job
+
+            async with self.async_session_maker() as db:
+                result = await db.execute(select(Job).where(Job.id == job_id))
+                db_job = result.scalar_one_or_none()
+
+                if not db_job:
+                    logger.warning(f"Database job not found for UUID {job_id}")
+                    return False
+
+                db_job.status = JobStatusEnum.PAUSED
+                db_job.resume_tasks = resume_tasks
+                await db.commit()
+
+                logger.info(f"Marked database job {db_job.id} paused")
+                return True
+
+        except Exception as e:
+            logger.error(f"Failed to mark job {job_id} paused: {e}")
+            return False
+
     async def get_job_by_uuid(self, job_id: uuid.UUID) -> Optional[Dict[str, object]]:
         """Get job data by UUID"""
         try:

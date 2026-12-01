@@ -5,7 +5,6 @@ Tests for RecoveryService - Recovery and cleanup functionality tests
 import pytest
 import asyncio
 from unittest.mock import Mock, AsyncMock, patch
-from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -96,106 +95,6 @@ class TestRecoveryServiceDatabaseRecovery:
 
         # Verify execute was called
         mock_db.execute.assert_called_once()
-
-    async def test_recover_database_job_records_with_interrupted_jobs(
-        self, recovery_service: RecoveryService, mock_repository: Mock
-    ) -> None:
-        """Test recovery with interrupted jobs."""
-        # Create mock async session
-        mock_db = AsyncMock(spec=AsyncSession)
-
-        # Create mock interrupted job
-        mock_job = Mock()
-        mock_job.id = 1
-        mock_job.job_type = "manual_backup"
-        mock_job.repository_id = 1
-        mock_job.started_at = datetime.now()
-        mock_job.tasks = []
-
-        # Create mock interrupted task
-        mock_task = Mock()
-        mock_task.task_name = "backup_task"
-
-        # Mock the queries - there are 3 queries:
-        # 1. Query for interrupted jobs
-        mock_job_result = Mock()
-        mock_job_result.scalars.return_value.all.return_value = [mock_job]
-
-        # 2. Query for running tasks of the job
-        mock_task_result = Mock()
-        mock_task_result.scalars.return_value.all.return_value = [mock_task]
-
-        # 3. Query for the repository
-        mock_repo_result = Mock()
-        mock_repo_result.scalar_one_or_none.return_value = mock_repository
-
-        # Set up execute to return different results for different queries
-        mock_db.execute.side_effect = [
-            mock_job_result,
-            mock_task_result,
-            mock_repo_result,
-        ]
-
-        # Mock the session maker context manager
-        mock_session_context = Mock()
-        mock_session_context.__aenter__ = AsyncMock(return_value=mock_db)
-        mock_session_context.__aexit__ = AsyncMock(return_value=None)
-        recovery_service.session_maker.return_value = mock_session_context
-
-        with patch.object(
-            recovery_service, "_release_repository_lock", new_callable=AsyncMock
-        ) as mock_release:
-            await recovery_service.recover_database_job_records()
-
-            # Verify job was marked as failed
-            assert mock_job.status == "failed"
-            assert mock_job.finished_at is not None
-            assert "cancelled on startup" in mock_job.error.lower()
-
-            # Verify task was marked as failed
-            assert mock_task.status == "failed"
-            assert mock_task.completed_at is not None
-            assert "cancelled on startup" in mock_task.error.lower()
-
-            # Verify repository lock was released
-            mock_release.assert_called_once_with(mock_repository)
-
-    async def test_recover_database_job_records_non_backup_job(
-        self, recovery_service: RecoveryService
-    ) -> None:
-        """Test recovery with non-backup job types."""
-        # Create mock async session
-        mock_db = AsyncMock(spec=AsyncSession)
-
-        # Create mock non-backup job
-        mock_job = Mock()
-        mock_job.id = 1
-        mock_job.job_type = "scan"  # Not a backup job
-        mock_job.repository_id = None
-        mock_job.started_at = datetime.now()
-        mock_job.tasks = []
-
-        # Mock the queries
-        mock_job_result = Mock()
-        mock_job_result.scalars.return_value.all.return_value = [mock_job]
-        mock_db.execute.return_value = mock_job_result
-
-        # Mock the session maker context manager
-        mock_session_context = Mock()
-        mock_session_context.__aenter__ = AsyncMock(return_value=mock_db)
-        mock_session_context.__aexit__ = AsyncMock(return_value=None)
-        recovery_service.session_maker.return_value = mock_session_context
-
-        with patch.object(
-            recovery_service, "_release_repository_lock", new_callable=AsyncMock
-        ) as mock_release:
-            await recovery_service.recover_database_job_records()
-
-            # Verify job was marked as failed
-            assert mock_job.status == "failed"
-
-            # Verify repository lock was NOT released (not a backup job)
-            mock_release.assert_not_called()
 
     async def test_recover_database_job_records_exception_handling(
         self, recovery_service: RecoveryService

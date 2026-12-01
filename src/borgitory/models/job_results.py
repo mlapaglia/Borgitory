@@ -22,6 +22,8 @@ class JobStatusEnum(str, Enum):
     CANCELLED = "cancelled"
     STOPPED = "stopped"
     QUEUED = "queued"
+    # Interrupted by an application shutdown; resumed on the next startup
+    PAUSED = "paused"
 
 
 class JobTypeEnum(str, Enum):

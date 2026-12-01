@@ -37,7 +37,7 @@ from borgitory.api import (
 )
 from borgitory.dependencies import (
     get_db,
-    get_recovery_service,
+    get_recovery_service_for_startup,
     get_package_restoration_service_for_startup,
     get_job_manager_singleton,
     get_scheduler_service_singleton,
@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as e:
             logger.error(f"Package restoration failed during startup: {e}")
 
-        recovery_service = get_recovery_service()
+        recovery_service = get_recovery_service_for_startup()
         await recovery_service.recover_stale_jobs()
 
         scheduler_service = get_scheduler_service_singleton()

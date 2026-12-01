@@ -105,6 +105,10 @@ class JobManagerConfig:
     # Cloud backup settings
     max_concurrent_cloud_uploads: int = 3
 
+    # Shutdown: how long running borg processes get to checkpoint and release
+    # their repository locks before they are killed
+    shutdown_timeout: float = 30.0
+
 
 @dataclass
 class JobManagerDependencies:
@@ -188,6 +192,10 @@ class BorgJob:
     schedule: Optional["Schedule"] = None
 
     cloud_sync_config_id: Optional[int] = None
+
+    # The definitions the tasks were built from (one per task, JSON-serializable),
+    # kept unmodified so a job paused by a shutdown can be rebuilt on startup
+    task_definitions: List[Dict[str, object]] = field(default_factory=list)
 
     def get_current_task(self) -> Optional[BorgJobTask]:
         """Get the currently executing task (for composite jobs)"""
