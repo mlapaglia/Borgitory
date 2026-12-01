@@ -36,6 +36,10 @@ apscheduler==3.11.3 \
     --hash=sha256:bbeb2ec02d23d3c06a6c07ed7f0f3939ada6680eb121fae809a69bb42c537a30 \
     --hash=sha256:cd2fcc9330039a81a5893472ad49facf23a6d5604cbe1d918c835c6de7834d5a
     # via borgitory (pyproject.toml)
+babel==2.19.0 \
+    --hash=sha256:6d49734aed1d595b2c065d012174df8c83964692f26fc461702281634dd7555b \
+    --hash=sha256:fddd2cbbbac7c299af3c2880be23609c331bd94f0912baca6cb0abfe054dfc27
+    # via cron-descriptor
 bcrypt==5.0.0 \
     --hash=sha256:046ad6db88edb3c5ece4369af997938fb1c19d6a699b9c1b27b0db432faae4c4 \
     --hash=sha256:0c418ca99fd47e9c59a301744d63328f17798b5947b0f791e9af3c1c499c2d0a \
@@ -389,9 +393,9 @@ click==8.5.1 \
     # via
     #   apprise
     #   uvicorn
-cron-descriptor==2.2.1 \
-    --hash=sha256:23b42aca983841333aaf28095024e0457f005621d03e658edbd7316a5f2bbd42 \
-    --hash=sha256:6759056f43b3cabca274b5df182bb63571f2f383bdd4d9d3ff4662c527430a65
+cron-descriptor==2.3.5 \
+    --hash=sha256:63fe96544d8a7fe6d6e655b87abc3cbac9e76fd404fb9834c3fc2696d2e665fd \
+    --hash=sha256:e2170f9364319d8ea6f7c2a9351a55d2aee612269e5c402181819ac7a7cfce8a
     # via borgitory (pyproject.toml)
 cryptography==50.0.2 \
     --hash=sha256:0ddc924c04591c2811ca024d62ecad4f7f6f08af8939c211438f48a16bd23602 \
