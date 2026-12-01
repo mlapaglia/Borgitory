@@ -95,7 +95,8 @@ class RecoveryService:
         and release the locks of their repositories.
 
         Jobs paused by a graceful shutdown that recorded tasks to resume are returned,
-        to be resumed; all other interrupted jobs are marked as failed.
+        to be resumed, and stay paused until they are; all other interrupted jobs
+        are marked as failed.
         """
         resumable_jobs: List[ResumableJob] = []
         try:
@@ -119,49 +120,29 @@ class RecoveryService:
                 for job in interrupted_jobs:
                     resumable = self._resumable_job(job)
                     if resumable:
+                        # Closed out once its replacement job exists, so its
+                        # remaining tasks are not lost if startup stops before that
                         logger.info(
                             f"Resuming job {job.id} ({job.type}), paused by shutdown"
                         )
                         resumable_jobs.append(resumable)
-                        job.status = JobStatusEnum.STOPPED
-                        job.error = "Paused when the application shut down; resumed in a new job on restart"
-                        running_task_error = (
-                            "Interrupted by application shutdown; resumed on restart"
-                        )
-                        pending_task_status = TaskStatusEnum.SKIPPED
-                        pending_task_error = "Resumed in a new job on restart"
                     else:
                         logger.info(
                             f"Cancelling database job record {job.id} ({job.type}) - was running since {job.started_at}"
                         )
-                        job.status = JobStatusEnum.FAILED
-                        job.error = f"Error: Job cancelled on startup - was running when application shut down (started: {job.started_at})"
-                        running_task_error = "Task cancelled on startup - job was interrupted by application shutdown"
-                        pending_task_status = TaskStatusEnum.FAILED
-                        pending_task_error = running_task_error
-                    job.finished_at = now_utc()
-                    job.resume_tasks = None
-
-                    task_result = await db.execute(
-                        select(JobTask).where(
-                            JobTask.job_id == job.id,
-                            JobTask.status.in_(UNFINISHED_TASK_STATUSES),
+                        task_error = "Task cancelled on startup - job was interrupted by application shutdown"
+                        self._close_job(
+                            job,
+                            JobStatusEnum.FAILED,
+                            f"Error: Job cancelled on startup - was running when application shut down (started: {job.started_at})",
                         )
-                    )
-                    for task in task_result.scalars().all():
-                        if task.status == TaskStatusEnum.RUNNING:
-                            task.status = (
-                                TaskStatusEnum.STOPPED
-                                if resumable
-                                else TaskStatusEnum.FAILED
-                            )
-                            task.error = running_task_error
-                        else:
-                            task.status = pending_task_status
-                            task.error = pending_task_error
-                        task.completed_at = now_utc()
-                        logger.info(
-                            f"  Task '{task.task_name}' marked as {TaskStatusEnum(task.status).value}"
+                        await self._close_tasks(
+                            db,
+                            job.id,
+                            TaskStatusEnum.FAILED,
+                            task_error,
+                            TaskStatusEnum.FAILED,
+                            task_error,
                         )
 
                     # The job may have left its repository locked: a borg process
@@ -193,6 +174,41 @@ class RecoveryService:
             return []
 
         return resumable_jobs
+
+    @staticmethod
+    def _close_job(job: Job, status: str, error: str) -> None:
+        job.status = status
+        job.error = error
+        job.finished_at = now_utc()
+        job.resume_tasks = None
+
+    @staticmethod
+    async def _close_tasks(
+        db: AsyncSession,
+        job_id: uuid.UUID,
+        running_status: str,
+        running_error: str,
+        pending_status: str,
+        pending_error: str,
+    ) -> None:
+        """Close out the tasks of an interrupted job that had not finished"""
+        task_result = await db.execute(
+            select(JobTask).where(
+                JobTask.job_id == job_id,
+                JobTask.status.in_(UNFINISHED_TASK_STATUSES),
+            )
+        )
+        for task in task_result.scalars().all():
+            if task.status == TaskStatusEnum.RUNNING:
+                task.status = running_status
+                task.error = running_error
+            else:
+                task.status = pending_status
+                task.error = pending_error
+            task.completed_at = now_utc()
+            logger.info(
+                f"  Task '{task.task_name}' marked as {TaskStatusEnum(task.status).value}"
+            )
 
     def _resumable_job(self, job: Job) -> Optional[ResumableJob]:
         """The job to resume for a paused job record, if it can be resumed"""
@@ -250,6 +266,41 @@ class RecoveryService:
                     f"Failed to resume paused job {resumable.paused_job_id}: {e}"
                 )
                 await self._mark_resume_failed(resumable.paused_job_id, str(e))
+                continue
+
+            await self._close_resumed_job(resumable.paused_job_id, new_job_id)
+
+    async def _close_resumed_job(
+        self, job_id: uuid.UUID, new_job_id: uuid.UUID
+    ) -> None:
+        """Close out a paused job now that a new job runs its remaining tasks.
+
+        If startup stops before this is saved, the job is still paused and is
+        resumed again on the next start: its remaining tasks may then run twice,
+        which a backup handles by deduplicating, rather than not at all.
+        """
+        try:
+            async with self.session_maker() as db:
+                result = await db.execute(select(Job).where(Job.id == job_id))
+                job = result.scalar_one_or_none()
+                if job is None:
+                    return
+                self._close_job(
+                    job,
+                    JobStatusEnum.STOPPED,
+                    f"Paused when the application shut down; resumed on restart as job {new_job_id}",
+                )
+                await self._close_tasks(
+                    db,
+                    job.id,
+                    TaskStatusEnum.STOPPED,
+                    "Interrupted by application shutdown; resumed on restart",
+                    TaskStatusEnum.SKIPPED,
+                    f"Resumed on restart as job {new_job_id}",
+                )
+                await db.commit()
+        except Exception as e:
+            logger.error(f"Failed to close out resumed job {job_id}: {e}")
 
     async def _mark_resume_failed(self, job_id: uuid.UUID, error: str) -> None:
         try:
@@ -258,8 +309,20 @@ class RecoveryService:
                 job = result.scalar_one_or_none()
                 if job is None:
                     return
-                job.status = JobStatusEnum.FAILED
-                job.error = f"Error: Job paused when the application shut down could not be resumed: {error}"
+                self._close_job(
+                    job,
+                    JobStatusEnum.FAILED,
+                    f"Error: Job paused when the application shut down could not be resumed: {error}",
+                )
+                task_error = "Task not resumed: the job could not be resumed on restart"
+                await self._close_tasks(
+                    db,
+                    job.id,
+                    TaskStatusEnum.FAILED,
+                    task_error,
+                    TaskStatusEnum.FAILED,
+                    task_error,
+                )
                 await db.commit()
         except Exception as e:
             logger.error(f"Failed to record resume failure of job {job_id}: {e}")

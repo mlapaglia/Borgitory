@@ -3,6 +3,7 @@ Tests for JobExecutor.interrupt_running_processes, with real processes
 """
 
 import asyncio
+import signal
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,13 @@ pytestmark = pytest.mark.skipif(
 EXITS_ON_SIGINT = (
     "import signal, sys, time\n"
     "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+    "print('ready', flush=True)\n"
+    "time.sleep(60)\n"
+)
+IGNORES_SIGINT_AND_SIGTERM = (
+    "import signal, time\n"
+    "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
     "print('ready', flush=True)\n"
     "time.sleep(60)\n"
 )
@@ -69,15 +77,26 @@ async def test_running_process_gets_sigint(executor: JobExecutor) -> None:
     assert process.returncode == 0
 
 
-async def test_process_ignoring_sigint_is_killed_after_timeout(
+async def test_process_still_running_after_timeout_is_terminated(
     executor: JobExecutor,
 ) -> None:
+    # Like borg in the middle of a large file: it only stops at the end of it
     process = await _start(executor, IGNORES_SIGINT)
 
     await executor.interrupt_running_processes(timeout=0.5)
 
-    assert process.returncode is not None
-    assert process.returncode != 0
+    assert process.returncode == -signal.SIGTERM
+
+
+async def test_process_ignoring_sigterm_is_killed(
+    executor: JobExecutor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("borgitory.services.jobs.job_executor.TERMINATE_TIMEOUT", 0.5)
+    process = await _start(executor, IGNORES_SIGINT_AND_SIGTERM)
+
+    await executor.interrupt_running_processes(timeout=0.5)
+
+    assert process.returncode == -signal.SIGKILL
 
 
 async def test_finished_processes_are_not_signalled(executor: JobExecutor) -> None:
@@ -96,3 +115,35 @@ async def test_monitored_process_reports_interrupt(executor: JobExecutor) -> Non
     result = await asyncio.wait_for(monitor, timeout=5)
 
     assert result.return_code == 0
+
+
+async def test_no_process_starts_after_interrupt(executor: JobExecutor) -> None:
+    await executor.interrupt_running_processes(timeout=1)
+
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await executor.start_process([sys.executable, "-c", "pass"])
+
+
+async def test_process_being_created_during_interrupt_gets_sigint() -> None:
+    creating = asyncio.Event()
+    finish_creating = asyncio.Event()
+
+    class SlowCommandExecutor(SubprocessCommandExecutor):
+        async def create_subprocess(self, *args: Any, **kwargs: Any) -> Any:
+            creating.set()
+            await finish_creating.wait()
+            return await super().create_subprocess(*args, **kwargs)
+
+    executor = JobExecutor(command_executor=SlowCommandExecutor())  # type: ignore[arg-type]
+    starting = asyncio.create_task(
+        executor.start_process([sys.executable, "-c", EXITS_ON_SIGINT])
+    )
+    await creating.wait()
+
+    assert await executor.interrupt_running_processes(timeout=1) == 0
+    finish_creating.set()
+    process = await starting
+
+    # Interrupted as soon as it started, so it exits instead of sleeping for a minute
+    await asyncio.wait_for(process.wait(), timeout=10)
+    assert process.returncode is not None

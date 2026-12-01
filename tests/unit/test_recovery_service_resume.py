@@ -324,3 +324,111 @@ async def test_mark_unknown_job_paused(
         await JobDatabaseManager(session_maker).mark_job_paused(uuid.uuid4(), None)
         is False
     )
+
+
+async def test_paused_job_stays_paused_until_its_replacement_exists(
+    session_maker: async_sessionmaker[AsyncSession], job_manager: Mock
+) -> None:
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(
+        session_maker,
+        repository_id,
+        JobStatusEnum.PAUSED,
+        resume_tasks=[BACKUP],
+        task_statuses=[TaskStatusEnum.RUNNING],
+    )
+    service = _service(session_maker, job_manager)
+    status_while_resuming: List[str] = []
+    new_job_id = uuid.uuid4()
+
+    async def resume(**kwargs: object) -> uuid.UUID:
+        status_while_resuming.append((await _job(session_maker, job_id)).status)
+        return new_job_id
+
+    job_manager.create_composite_job.side_effect = resume
+    with patch.object(service, "_release_repository_lock", new_callable=AsyncMock):
+        await service.recover_stale_jobs()
+
+    # Had startup stopped before the new job was created, the next start would
+    # still find the job paused, with its tasks to resume
+    assert status_while_resuming == [JobStatusEnum.PAUSED]
+    job = await _job(session_maker, job_id)
+    assert job.status == JobStatusEnum.STOPPED
+    assert job.error is not None and str(new_job_id) in job.error
+    assert job.resume_tasks is None
+    assert [t.status for t in await _tasks(session_maker, job_id)] == [
+        TaskStatusEnum.STOPPED
+    ]
+
+
+async def test_job_that_cannot_be_resumed_has_its_tasks_failed(
+    session_maker: async_sessionmaker[AsyncSession], job_manager: Mock
+) -> None:
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(
+        session_maker,
+        repository_id,
+        JobStatusEnum.PAUSED,
+        resume_tasks=[BACKUP],
+        task_statuses=[TaskStatusEnum.RUNNING, TaskStatusEnum.PENDING],
+    )
+    job_manager.create_composite_job.side_effect = RuntimeError("queue is closed")
+    service = _service(session_maker, job_manager)
+
+    with patch.object(service, "_release_repository_lock", new_callable=AsyncMock):
+        await service.recover_stale_jobs()
+
+    job = await _job(session_maker, job_id)
+    assert job.resume_tasks is None
+    assert job.finished_at is not None
+    assert [t.status for t in await _tasks(session_maker, job_id)] == [
+        TaskStatusEnum.FAILED,
+        TaskStatusEnum.FAILED,
+    ]
+
+
+async def test_running_status_does_not_replace_a_pause(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from borgitory.services.jobs.job_database_manager import JobDatabaseManager
+
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(session_maker, repository_id, JobStatusEnum.PENDING)
+    database_manager = JobDatabaseManager(session_maker)
+    await database_manager.mark_job_paused(job_id, [BACKUP.to_dict()])
+
+    updated = await database_manager.update_job_status(job_id, JobStatusEnum.RUNNING)
+
+    assert updated is False
+    job = await _job(session_maker, job_id)
+    assert job.status == JobStatusEnum.PAUSED
+    assert job.resume_tasks == [BACKUP.to_dict()]
+
+
+async def test_finishing_status_replaces_a_pause(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from borgitory.services.jobs.job_database_manager import JobDatabaseManager
+
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(session_maker, repository_id, JobStatusEnum.PAUSED)
+    database_manager = JobDatabaseManager(session_maker)
+
+    assert await database_manager.update_job_status(
+        job_id, JobStatusEnum.COMPLETED, now_utc()
+    )
+    assert (await _job(session_maker, job_id)).status == JobStatusEnum.COMPLETED
+
+
+async def test_running_status_is_saved_for_a_job_that_is_not_paused(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    from borgitory.services.jobs.job_database_manager import JobDatabaseManager
+
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(session_maker, repository_id, JobStatusEnum.PENDING)
+
+    assert await JobDatabaseManager(session_maker).update_job_status(
+        job_id, JobStatusEnum.RUNNING
+    )
+    assert (await _job(session_maker, job_id)).status == JobStatusEnum.RUNNING

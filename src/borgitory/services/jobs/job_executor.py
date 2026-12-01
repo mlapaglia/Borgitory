@@ -24,6 +24,10 @@ from borgitory.utils.security import create_borg_command
 logger = logging.getLogger(__name__)
 
 
+# How long a process gets to exit on SIGTERM, once it has not stopped on SIGINT
+TERMINATE_TIMEOUT = 10.0
+
+
 class JobExecutor:
     """Handles subprocess execution and output monitoring"""
 
@@ -34,6 +38,8 @@ class JobExecutor:
         self.command_executor = command_executor
         # Processes started here that may still be running, so a shutdown can stop them
         self._running_processes: Set[asyncio.subprocess.Process] = set()
+        # Set once a shutdown interrupts the running processes
+        self._interrupting = False
         self.progress_pattern = re.compile(
             r"(?P<original_size>\d+)\s+(?P<compressed_size>\d+)\s+(?P<deduplicated_size>\d+)\s+"
             r"(?P<nfiles>\d+)\s+(?P<path>.*)"
@@ -46,6 +52,10 @@ class JobExecutor:
         cwd: Optional[str] = None,
     ) -> asyncio.subprocess.Process:
         """Start a subprocess with the given command"""
+        if self._interrupting:
+            raise RuntimeError(
+                "Not starting a process: the application is shutting down"
+            )
         try:
             logger.info(f"Starting process: {' '.join(command[:3])}...")
 
@@ -61,6 +71,10 @@ class JobExecutor:
             logger.info(f"Process started with PID: {process.pid}")
             self._forget_finished_processes()
             self._running_processes.add(process)
+            if self._interrupting:
+                # Being created when the running processes were interrupted, so it
+                # was not among them: interrupt it now so it cannot keep its lock
+                self._interrupt(process)
             return process
 
         except Exception as e:
@@ -116,16 +130,48 @@ class JobExecutor:
             p for p in self._running_processes if p.returncode is None
         }
 
+    @staticmethod
+    def _interrupt(process: asyncio.subprocess.Process) -> None:
+        try:
+            if sys.platform == "win32":
+                # Windows cannot deliver SIGINT to a child process
+                process.terminate()
+            else:
+                process.send_signal(signal.SIGINT)
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            logger.warning(f"Failed to interrupt process {process.pid}: {e}")
+
+    @staticmethod
+    async def _wait_for_exit(
+        processes: List[asyncio.subprocess.Process], timeout: float
+    ) -> List[asyncio.subprocess.Process]:
+        """Wait for the processes to exit; returns those still running"""
+        running = [p for p in processes if p.returncode is None]
+        if running:
+            await asyncio.wait(
+                [asyncio.ensure_future(p.wait()) for p in running], timeout=timeout
+            )
+        return [p for p in running if p.returncode is None]
+
     async def interrupt_running_processes(self, timeout: float = 30.0) -> int:
         """Interrupt every running process started by this executor and wait for them to exit.
 
-        Processes get SIGINT, the same as Ctrl-C: borg then writes a checkpoint
-        (for create) and releases its repository lock before exiting. Processes
-        still running after the timeout are killed.
+        Processes get SIGINT, the same as Ctrl-C: borg writes a checkpoint (for
+        create) and releases its repository lock before exiting. It only stops at
+        the end of the file it is reading, which for a large file can take longer
+        than the timeout. Processes still running then get SIGTERM, on which borg
+        exits at once and releases its lock, though without a checkpoint; any
+        still running after that are killed.
+
+        From then on no new process is started, and one whose creation was
+        already under way is interrupted as soon as it starts.
 
         Returns:
             Number of processes that were interrupted
         """
+        self._interrupting = True
         self._forget_finished_processes()
         processes = list(self._running_processes)
         if not processes:
@@ -133,31 +179,28 @@ class JobExecutor:
 
         logger.info(f"Interrupting {len(processes)} running process(es)")
         for process in processes:
-            try:
-                if sys.platform == "win32":
-                    # Windows cannot deliver SIGINT to a child process
-                    process.terminate()
-                else:
-                    process.send_signal(signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            except Exception as e:
-                logger.warning(f"Failed to interrupt process {process.pid}: {e}")
+            self._interrupt(process)
+        still_running = await self._wait_for_exit(processes, timeout)
 
-        _, still_running = await asyncio.wait(
-            [asyncio.ensure_future(p.wait()) for p in processes], timeout=timeout
-        )
-        if still_running:
+        if still_running and sys.platform != "win32":
             logger.warning(
-                f"{len(still_running)} process(es) did not exit within {timeout:.0f}s, killing"
+                f"{len(still_running)} process(es) did not stop within {timeout:.0f}s, terminating"
             )
-            for process in processes:
-                if process.returncode is None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-            await asyncio.wait(still_running, timeout=5)
+            for process in still_running:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+            still_running = await self._wait_for_exit(still_running, TERMINATE_TIMEOUT)
+
+        if still_running:
+            logger.warning(f"{len(still_running)} process(es) still running, killing")
+            for process in still_running:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await self._wait_for_exit(still_running, 5)
 
         self._forget_finished_processes()
         return len(processes)

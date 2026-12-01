@@ -14,6 +14,7 @@ from typing import (
     Optional,
     List,
     AsyncGenerator,
+    Coroutine,
     TYPE_CHECKING,
 )
 
@@ -62,8 +63,15 @@ TERMINAL_JOB_STATUSES = frozenset(
 ACTIVE_JOB_STATUSES = frozenset(
     {JobStatusEnum.PENDING, JobStatusEnum.QUEUED, JobStatusEnum.RUNNING}
 )
-ACTIVE_TASK_STATUSES = frozenset(
-    {TaskStatusEnum.PENDING, TaskStatusEnum.QUEUED, TaskStatusEnum.RUNNING}
+# Tasks a paused job runs again on resume: those not started or not finished,
+# including the one a shutdown interrupted (STOPPED once the job records it)
+RESUMABLE_TASK_STATUSES = frozenset(
+    {
+        TaskStatusEnum.PENDING,
+        TaskStatusEnum.QUEUED,
+        TaskStatusEnum.RUNNING,
+        TaskStatusEnum.STOPPED,
+    }
 )
 # Tasks that do the job's actual work; pre-job hooks run again before these on resume
 WORK_TASK_TYPES = frozenset(
@@ -77,13 +85,16 @@ WORK_TASK_TYPES = frozenset(
 )
 # How long paused jobs get to record how their interrupted task ended
 PAUSED_JOB_SETTLE_TIMEOUT = 5.0
+# Time allowed for saving paused jobs, in all, so a slow database cannot use up
+# the stop grace period before borg is interrupted
+PAUSE_SAVE_TIMEOUT = 10.0
 PAUSED_TASK_MESSAGE = "Interrupted by application shutdown; the job resumes on restart"
 
 
 def _remaining_task_definitions(job: BorgJob) -> Optional[List[Dict[str, object]]]:
     """Definitions of the tasks a job paused by a shutdown still has to run.
 
-    That is every task that has not finished, preceded by the job's pre-job hooks
+    That is every task that has not finished (or was interrupted), preceded by the job's pre-job hooks
     when real work remains, so whatever they prepare (a database dump, a stopped
     service) is prepared again. None when the job cannot be resumed: it was not
     built from task definitions, a task already failed (resuming would hide the
@@ -97,7 +108,7 @@ def _remaining_task_definitions(job: BorgJob) -> Optional[List[Dict[str, object]
     remaining = [
         index
         for index, task in enumerate(job.tasks)
-        if task.status in ACTIVE_TASK_STATUSES
+        if task.status in RESUMABLE_TASK_STATUSES
     ]
     if not remaining:
         return None
@@ -1152,35 +1163,102 @@ class JobManager:
         even if the process is killed before its borg processes exit. Running
         processes are then interrupted: borg checkpoints and releases the
         repository lock, so the next start does not find the repository locked.
+        Once the jobs have stopped, the saved pauses are brought up to date with
+        any task that finished in the meantime.
         """
-        active_jobs = [
-            job for job in self.jobs.values() if job.status in ACTIVE_JOB_STATUSES
-        ]
-        if not active_jobs:
+        # Select and pause in one pass, with no await in between, so a job cannot
+        # finish after being selected and still be marked paused
+        pauses: Dict[uuid.UUID, Optional[List[Dict[str, object]]]] = {}
+        for job in self.jobs.values():
+            if job.status in ACTIVE_JOB_STATUSES:
+                pauses[job.id] = _remaining_task_definitions(job)
+                job.status = JobStatusEnum.PAUSED
+        if not pauses:
             return
 
-        logger.info(f"Pausing {len(active_jobs)} active job(s) for shutdown")
-        for job in active_jobs:
-            resume_tasks = _remaining_task_definitions(job)
-            job.status = JobStatusEnum.PAUSED
-            if self.database_manager:
-                try:
-                    await self.database_manager.mark_job_paused(job.id, resume_tasks)
-                except Exception as e:
-                    logger.error(f"Failed to save pause of job {job.id}: {e}")
-            logger.info(
-                f"Paused job {job.id}: "
-                + (
-                    f"{len(resume_tasks)} task(s) will resume on restart"
-                    if resume_tasks
-                    else "it cannot be resumed"
-                )
-            )
+        logger.info(f"Pausing {len(pauses)} active job(s) for shutdown")
+        await self._within_pause_save_timeout(
+            self._save_pauses(pauses), "Saving paused jobs"
+        )
 
         await self.executor.interrupt_running_processes(
             timeout=self.config.shutdown_timeout
         )
         await self._job_tasks.wait_all(timeout=PAUSED_JOB_SETTLE_TIMEOUT)
+
+        await self._within_pause_save_timeout(
+            self._update_saved_pauses(pauses), "Updating paused jobs"
+        )
+
+    @staticmethod
+    async def _within_pause_save_timeout(
+        saving: Coroutine[object, object, None], what: str
+    ) -> None:
+        try:
+            await asyncio.wait_for(saving, timeout=PAUSE_SAVE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.error(
+                f"{what} did not finish within {PAUSE_SAVE_TIMEOUT:.0f}s; a job whose "
+                "pause was not saved is marked failed on restart and its lock released"
+            )
+
+    async def _save_pauses(
+        self, pauses: Dict[uuid.UUID, Optional[List[Dict[str, object]]]]
+    ) -> None:
+        for job_id, resume_tasks in pauses.items():
+            saved = False
+            if self.database_manager:
+                try:
+                    saved = await self.database_manager.mark_job_paused(
+                        job_id, resume_tasks
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to save pause of job {job_id}: {e}")
+            if not saved:
+                logger.error(
+                    f"Pause of job {job_id} was not saved; it is marked failed on "
+                    "restart and its lock released"
+                )
+            elif resume_tasks:
+                logger.info(
+                    f"Paused job {job_id}: {len(resume_tasks)} task(s) will resume on restart"
+                )
+            else:
+                logger.info(f"Paused job {job_id}: it cannot be resumed")
+
+    async def _update_saved_pauses(
+        self, pauses: Dict[uuid.UUID, Optional[List[Dict[str, object]]]]
+    ) -> None:
+        """Bring the saved pauses up to date with tasks that finished while the
+        jobs were being paused, so those do not run again on restart."""
+        if not self.database_manager:
+            return
+        for job_id, saved_resume_tasks in pauses.items():
+            job = self.jobs.get(job_id)
+            if job is None or not self._is_paused(job):
+                continue
+            try:
+                if job.tasks and all(
+                    task.status in (TaskStatusEnum.COMPLETED, TaskStatusEnum.SKIPPED)
+                    for task in job.tasks
+                ):
+                    # Its last task finished while it was being paused
+                    job.status = JobStatusEnum.COMPLETED
+                    job.completed_at = now_utc()
+                    await self.database_manager.update_job_status(
+                        job.id, job.status, job.completed_at
+                    )
+                    logger.info(f"Job {job.id} finished while being paused")
+                    continue
+
+                resume_tasks = _remaining_task_definitions(job)
+                if resume_tasks is not None and resume_tasks != saved_resume_tasks:
+                    await self.database_manager.mark_job_paused(job.id, resume_tasks)
+                    logger.info(
+                        f"Paused job {job.id}: now {len(resume_tasks)} task(s) to resume"
+                    )
+            except Exception as e:
+                logger.error(f"Failed to update pause of job {job_id}: {e}")
 
     async def shutdown(self) -> None:
         """Shutdown the job manager, pausing active jobs so they resume on restart"""

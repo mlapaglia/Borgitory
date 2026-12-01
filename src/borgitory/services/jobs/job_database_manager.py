@@ -3,12 +3,12 @@ Job Database Manager - Handles database operations with dependency injection
 """
 
 import logging
-from typing import Dict, List, Optional, TYPE_CHECKING
+from typing import Dict, List, Optional, TYPE_CHECKING, cast
 from datetime import datetime
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy import select, delete, func
+from sqlalchemy import CursorResult, select, delete, func, update
 from borgitory.protocols.job_database_manager_protocol import JobDatabaseManagerProtocol
 from borgitory.services.jobs.job_models import TaskStatusEnum, TaskTypeEnum
 from borgitory.models.job_results import JobStatusEnum
@@ -19,6 +19,10 @@ if TYPE_CHECKING:
     from borgitory.services.jobs.job_models import BorgJobTask
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_JOB_STATUSES = frozenset(
+    {JobStatusEnum.PENDING, JobStatusEnum.QUEUED, JobStatusEnum.RUNNING}
+)
 
 
 @dataclass
@@ -94,9 +98,18 @@ class JobDatabaseManager(JobDatabaseManagerProtocol):
         output: Optional[str] = None,
         error_message: Optional[str] = None,
     ) -> bool:
-        """Update job status in database"""
+        """Update job status in database.
+
+        Setting an active status (pending, queued, running) leaves a job a shutdown
+        has paused in the meantime paused, so the pause is not lost; False then.
+        """
         try:
             from borgitory.models.database import Job
+
+            if status in _ACTIVE_JOB_STATUSES:
+                return await self._update_active_job_status(
+                    job_id, status, finished_at, output, error_message
+                )
 
             async with self.async_session_maker() as db:
                 result = await db.execute(select(Job).where(Job.id == job_id))
@@ -123,6 +136,43 @@ class JobDatabaseManager(JobDatabaseManagerProtocol):
         except Exception as e:
             logger.error(f"Failed to update job status: {e}")
             return False
+
+    async def _update_active_job_status(
+        self,
+        job_id: uuid.UUID,
+        status: JobStatusEnum,
+        finished_at: Optional[datetime],
+        output: Optional[str],
+        error_message: Optional[str],
+    ) -> bool:
+        from borgitory.models.database import Job
+
+        values: Dict[str, object] = {"status": status}
+        if finished_at:
+            values["finished_at"] = finished_at
+        if output is not None:
+            values["log_output"] = output
+        if error_message is not None:
+            values["error"] = error_message
+
+        async with self.async_session_maker() as db:
+            # One conditional statement, so a pause committed after the job was
+            # read cannot be overwritten
+            result = await db.execute(
+                update(Job)
+                .where(Job.id == job_id, Job.status != JobStatusEnum.PAUSED)
+                .values(**values)
+            )
+            await db.commit()
+
+        if cast(CursorResult[object], result).rowcount == 0:
+            logger.warning(
+                f"Database job {job_id} not updated to {status}: not found or paused"
+            )
+            return False
+
+        logger.info(f"Updated database job {job_id} status to {status}")
+        return True
 
     async def mark_job_paused(
         self,

@@ -321,3 +321,102 @@ class TestShutdownPausesJobs:
 
         run_backup.assert_not_called()
         assert job.status == JobStatusEnum.PAUSED
+
+
+class TestSavedPauses:
+    @pytest.fixture
+    def job_manager(self) -> JobManager:
+        deps = JobManagerFactory.create_for_testing()
+        return JobManager(
+            config=JobManagerConfig(shutdown_timeout=1.0), dependencies=deps
+        )
+
+    async def test_task_finishing_during_pause_is_not_resumed(
+        self, job_manager: JobManager
+    ) -> None:
+        job = _job_with_statuses(
+            [
+                TaskStatusEnum.COMPLETED,
+                TaskStatusEnum.RUNNING,
+                TaskStatusEnum.PENDING,
+                TaskStatusEnum.PENDING,
+                TaskStatusEnum.PENDING,
+            ]
+        )
+        job_manager.jobs[job.id] = job
+
+        async def backup_finishes_while_saving(
+            job_id: uuid.UUID, resume_tasks: object
+        ) -> bool:
+            job.tasks[1].status = TaskStatusEnum.COMPLETED
+            return True
+
+        mark_job_paused = AsyncMock(side_effect=backup_finishes_while_saving)
+        job_manager.database_manager.mark_job_paused = mark_job_paused  # type: ignore[method-assign]
+
+        await job_manager.shutdown()
+
+        assert mark_job_paused.await_count == 2
+        first, second = mark_job_paused.await_args_list
+        assert "Backup repo" in _names(first.args[1])
+        assert _names(second.args[1]) == [
+            "Pre-job hooks",
+            "Prune repo",
+            "Post-job hooks",
+            "Notify",
+        ]
+
+    async def test_job_finishing_during_pause_is_completed(
+        self, job_manager: JobManager
+    ) -> None:
+        job = _job_with_statuses(
+            [TaskStatusEnum.COMPLETED] * 4 + [TaskStatusEnum.RUNNING]
+        )
+        job_manager.jobs[job.id] = job
+
+        async def notification_finishes_while_saving(
+            job_id: uuid.UUID, resume_tasks: object
+        ) -> bool:
+            job.tasks[4].status = TaskStatusEnum.COMPLETED
+            return True
+
+        mark_job_paused = AsyncMock(side_effect=notification_finishes_while_saving)
+        update_job_status = AsyncMock(return_value=True)
+        job_manager.database_manager.mark_job_paused = mark_job_paused  # type: ignore[method-assign]
+        job_manager.database_manager.update_job_status = update_job_status  # type: ignore[method-assign]
+
+        await job_manager.shutdown()
+
+        mark_job_paused.assert_awaited_once()
+        assert update_job_status.await_args is not None
+        assert update_job_status.await_args.args[:2] == (
+            job.id,
+            JobStatusEnum.COMPLETED,
+        )
+        assert job.status == JobStatusEnum.COMPLETED
+
+    async def test_slow_pause_save_does_not_delay_interrupt(
+        self, job_manager: JobManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "borgitory.services.jobs.job_manager.PAUSE_SAVE_TIMEOUT", 0.1
+        )
+        job = _job_with_statuses(
+            [TaskStatusEnum.RUNNING] + [TaskStatusEnum.PENDING] * 4
+        )
+        job_manager.jobs[job.id] = job
+
+        async def database_locked(job_id: uuid.UUID, resume_tasks: object) -> bool:
+            await asyncio.Event().wait()
+            return True
+
+        interrupt_processes = AsyncMock(return_value=1)
+        job_manager.database_manager.mark_job_paused = AsyncMock(  # type: ignore[method-assign]
+            side_effect=database_locked
+        )
+        job_manager.executor.interrupt_running_processes = interrupt_processes  # type: ignore[method-assign]
+
+        await asyncio.wait_for(job_manager.shutdown(), timeout=5)
+
+        interrupt_processes.assert_awaited_once_with(timeout=1.0)
+        assert job.status == JobStatusEnum.PAUSED
