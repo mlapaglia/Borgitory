@@ -124,24 +124,49 @@ async def test_no_process_starts_after_interrupt(executor: JobExecutor) -> None:
         await executor.start_process([sys.executable, "-c", "pass"])
 
 
-async def test_process_being_created_during_interrupt_gets_sigint() -> None:
-    creating = asyncio.Event()
-    finish_creating = asyncio.Event()
+class SlowCommandExecutor(SubprocessCommandExecutor):
+    """Creates processes only once allowed to, like a slow process start"""
 
-    class SlowCommandExecutor(SubprocessCommandExecutor):
-        async def create_subprocess(self, *args: Any, **kwargs: Any) -> Any:
-            creating.set()
-            await finish_creating.wait()
-            return await super().create_subprocess(*args, **kwargs)
+    def __init__(self) -> None:
+        self.creating = asyncio.Event()
+        self.finish_creating = asyncio.Event()
 
-    executor = JobExecutor(command_executor=SlowCommandExecutor())  # type: ignore[arg-type]
+    async def create_subprocess(self, *args: Any, **kwargs: Any) -> Any:
+        self.creating.set()
+        await self.finish_creating.wait()
+        return await super().create_subprocess(*args, **kwargs)
+
+
+async def test_process_being_created_is_interrupted_with_the_others() -> None:
+    command_executor = SlowCommandExecutor()
+    executor = JobExecutor(command_executor=command_executor)  # type: ignore[arg-type]
     starting = asyncio.create_task(
         executor.start_process([sys.executable, "-c", EXITS_ON_SIGINT])
     )
-    await creating.wait()
+    await command_executor.creating.wait()
 
-    assert await executor.interrupt_running_processes(timeout=1) == 0
-    finish_creating.set()
+    interrupting = asyncio.create_task(executor.interrupt_running_processes(timeout=2))
+    await asyncio.sleep(0.2)
+    assert not interrupting.done()
+    command_executor.finish_creating.set()
+    process = await starting
+
+    # Waited for and interrupted with the others, so the shutdown also waits for
+    # it to exit and escalates if it does not
+    assert await interrupting == 1
+    assert process.returncode is not None
+
+
+async def test_process_created_after_the_timeout_still_gets_sigint() -> None:
+    command_executor = SlowCommandExecutor()
+    executor = JobExecutor(command_executor=command_executor)  # type: ignore[arg-type]
+    starting = asyncio.create_task(
+        executor.start_process([sys.executable, "-c", EXITS_ON_SIGINT])
+    )
+    await command_executor.creating.wait()
+
+    assert await executor.interrupt_running_processes(timeout=0.2) == 0
+    command_executor.finish_creating.set()
     process = await starting
 
     # Interrupted as soon as it started, so it exits instead of sleeping for a minute

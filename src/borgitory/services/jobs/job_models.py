@@ -84,6 +84,14 @@ if TYPE_CHECKING:
     from borgitory.services.rclone_service import RcloneService
 
 
+# Error of the task a shutdown interrupted, in a job that is resumed on restart
+PAUSED_TASK_MESSAGE = "Interrupted by application shutdown; the job resumes on restart"
+
+
+class JobNotSavedError(RuntimeError):
+    """A job could not be saved to the database, so it was not started"""
+
+
 @dataclass
 class JobManagerConfig:
     """Configuration for the job manager"""

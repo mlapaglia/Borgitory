@@ -20,7 +20,12 @@ from sqlalchemy.pool import StaticPool
 from borgitory.models.database import Base, Job, JobTask, Repository, StringUUID
 from borgitory.models.job_results import JobStatusEnum
 from borgitory.protocols.job_protocols import TaskDefinition
-from borgitory.services.jobs.job_models import TaskStatusEnum, TaskTypeEnum
+from borgitory.services.jobs.job_models import (
+    JobNotSavedError,
+    PAUSED_TASK_MESSAGE,
+    TaskStatusEnum,
+    TaskTypeEnum,
+)
 from borgitory.services.recovery_service import RecoveryService
 from borgitory.utils.datetime_utils import now_utc
 
@@ -432,3 +437,61 @@ async def test_running_status_is_saved_for_a_job_that_is_not_paused(
         job_id, JobStatusEnum.RUNNING
     )
     assert (await _job(session_maker, job_id)).status == JobStatusEnum.RUNNING
+
+
+async def test_job_whose_replacement_was_not_saved_stays_paused(
+    session_maker: async_sessionmaker[AsyncSession], job_manager: Mock
+) -> None:
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(
+        session_maker, repository_id, JobStatusEnum.PAUSED, resume_tasks=[BACKUP]
+    )
+    job_manager.create_composite_job.side_effect = JobNotSavedError("disk I/O error")
+    service = _service(session_maker, job_manager)
+
+    with patch.object(service, "_release_repository_lock", new_callable=AsyncMock):
+        await service.recover_stale_jobs()
+
+    # Resumed on the next start instead
+    job = await _job(session_maker, job_id)
+    assert job.status == JobStatusEnum.PAUSED
+    assert job.resume_tasks == [BACKUP.to_dict()]
+
+
+async def test_failed_resume_fails_the_task_the_shutdown_stopped(
+    session_maker: async_sessionmaker[AsyncSession], job_manager: Mock
+) -> None:
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(
+        session_maker, repository_id, JobStatusEnum.PAUSED, resume_tasks=[BACKUP]
+    )
+    async with session_maker() as db:
+        for order, (status, error) in enumerate(
+            [
+                (TaskStatusEnum.COMPLETED, None),
+                (TaskStatusEnum.STOPPED, "Stopped by user"),
+                (TaskStatusEnum.STOPPED, PAUSED_TASK_MESSAGE),
+                (TaskStatusEnum.PENDING, None),
+            ]
+        ):
+            task = JobTask()
+            task.job_id = StringUUID(job_id.hex)
+            task.task_type = "backup"
+            task.task_name = f"task {order}"
+            task.status = status
+            task.error = error
+            task.task_order = order
+            db.add(task)
+        await db.commit()
+    job_manager.create_composite_job.side_effect = RuntimeError("queue is closed")
+    service = _service(session_maker, job_manager)
+
+    with patch.object(service, "_release_repository_lock", new_callable=AsyncMock):
+        await service.recover_stale_jobs()
+
+    assert [t.status for t in await _tasks(session_maker, job_id)] == [
+        TaskStatusEnum.COMPLETED,
+        TaskStatusEnum.STOPPED,
+        TaskStatusEnum.FAILED,
+        TaskStatusEnum.FAILED,
+    ]

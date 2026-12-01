@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__)
 
 
 # How long a process gets to exit on SIGTERM, once it has not stopped on SIGINT
-TERMINATE_TIMEOUT = 10.0
+TERMINATE_TIMEOUT = 5.0
+# How long a killed process gets to exit
+KILL_TIMEOUT = 2.0
 
 
 class JobExecutor:
@@ -40,6 +42,10 @@ class JobExecutor:
         self._running_processes: Set[asyncio.subprocess.Process] = set()
         # Set once a shutdown interrupts the running processes
         self._interrupting = False
+        # Processes being created, which a shutdown waits for
+        self._creations = 0
+        self._no_creations = asyncio.Event()
+        self._no_creations.set()
         self.progress_pattern = re.compile(
             r"(?P<original_size>\d+)\s+(?P<compressed_size>\d+)\s+(?P<deduplicated_size>\d+)\s+"
             r"(?P<nfiles>\d+)\s+(?P<path>.*)"
@@ -56,6 +62,8 @@ class JobExecutor:
             raise RuntimeError(
                 "Not starting a process: the application is shutting down"
             )
+        self._creations += 1
+        self._no_creations.clear()
         try:
             logger.info(f"Starting process: {' '.join(command[:3])}...")
 
@@ -72,14 +80,19 @@ class JobExecutor:
             self._forget_finished_processes()
             self._running_processes.add(process)
             if self._interrupting:
-                # Being created when the running processes were interrupted, so it
-                # was not among them: interrupt it now so it cannot keep its lock
+                # Created too late to be among the processes the shutdown
+                # interrupted: interrupt it now. The shutdown still terminates it
+                # with the others if it does not stop.
                 self._interrupt(process)
             return process
 
         except Exception as e:
             logger.error(f"Failed to start process: {e}")
             raise
+        finally:
+            self._creations -= 1
+            if self._creations == 0:
+                self._no_creations.set()
 
     async def monitor_process_output(
         self,
@@ -165,23 +178,35 @@ class JobExecutor:
         exits at once and releases its lock, though without a checkpoint; any
         still running after that are killed.
 
-        From then on no new process is started, and one whose creation was
-        already under way is interrupted as soon as it starts.
+        No new process is started from then on. Processes being created are
+        waited for, within the same timeout, so they are interrupted, terminated
+        and killed with the others; one whose creation takes longer still is
+        interrupted as it starts.
 
         Returns:
             Number of processes that were interrupted
         """
         self._interrupting = True
-        self._forget_finished_processes()
-        processes = list(self._running_processes)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            await asyncio.wait_for(self._no_creations.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"{self._creations} process(es) still being created; interrupting them as they start"
+            )
+        timeout = max(0.0, timeout - (loop.time() - started))
+
+        processes = self._unfinished_processes()
         if not processes:
             return 0
 
         logger.info(f"Interrupting {len(processes)} running process(es)")
         for process in processes:
             self._interrupt(process)
-        still_running = await self._wait_for_exit(processes, timeout)
+        await self._wait_for_exit(processes, timeout)
 
+        still_running = self._unfinished_processes()
         if still_running and sys.platform != "win32":
             logger.warning(
                 f"{len(still_running)} process(es) did not stop within {timeout:.0f}s, terminating"
@@ -191,8 +216,9 @@ class JobExecutor:
                     process.terminate()
                 except ProcessLookupError:
                     pass
-            still_running = await self._wait_for_exit(still_running, TERMINATE_TIMEOUT)
+            await self._wait_for_exit(still_running, TERMINATE_TIMEOUT)
 
+        still_running = self._unfinished_processes()
         if still_running:
             logger.warning(f"{len(still_running)} process(es) still running, killing")
             for process in still_running:
@@ -200,10 +226,14 @@ class JobExecutor:
                     process.kill()
                 except ProcessLookupError:
                     pass
-            await self._wait_for_exit(still_running, 5)
+            await self._wait_for_exit(still_running, KILL_TIMEOUT)
 
         self._forget_finished_processes()
         return len(processes)
+
+    def _unfinished_processes(self) -> List[asyncio.subprocess.Process]:
+        self._forget_finished_processes()
+        return list(self._running_processes)
 
     def parse_progress_line(self, line: str) -> Dict[str, object]:
         """Parse Borg output line for progress information"""

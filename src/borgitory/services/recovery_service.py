@@ -13,14 +13,18 @@ import uuid
 from dataclasses import dataclass
 from typing import List, Optional, TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from borgitory.models.database import Job, JobTask, Repository
 from borgitory.models.job_results import JobStatusEnum
 from borgitory.protocols.command_executor_protocol import CommandExecutorProtocol
 from borgitory.protocols.job_protocols import TaskDefinition
-from borgitory.services.jobs.job_models import TaskStatusEnum
+from borgitory.services.jobs.job_models import (
+    JobNotSavedError,
+    PAUSED_TASK_MESSAGE,
+    TaskStatusEnum,
+)
 from borgitory.services.repositories.repository_environment import (
     build_repository_env_overrides,
 )
@@ -191,15 +195,25 @@ class RecoveryService:
         pending_status: str,
         pending_error: str,
     ) -> None:
-        """Close out the tasks of an interrupted job that had not finished"""
+        """Close out the tasks of an interrupted job that had not finished.
+
+        The running task, or the one a shutdown stopped, gets the running status;
+        the tasks after it the pending status.
+        """
         task_result = await db.execute(
             select(JobTask).where(
                 JobTask.job_id == job_id,
-                JobTask.status.in_(UNFINISHED_TASK_STATUSES),
+                or_(
+                    JobTask.status.in_(UNFINISHED_TASK_STATUSES),
+                    and_(
+                        JobTask.status == TaskStatusEnum.STOPPED,
+                        JobTask.error == PAUSED_TASK_MESSAGE,
+                    ),
+                ),
             )
         )
         for task in task_result.scalars().all():
-            if task.status == TaskStatusEnum.RUNNING:
+            if task.status in (TaskStatusEnum.RUNNING, TaskStatusEnum.STOPPED):
                 task.status = running_status
                 task.error = running_error
             else:
@@ -261,6 +275,13 @@ class RecoveryService:
                 logger.info(
                     f"Resumed paused job {resumable.paused_job_id} as job {new_job_id}"
                 )
+            except JobNotSavedError as e:
+                # Left paused, with its tasks, to be resumed on the next start
+                logger.error(
+                    f"Failed to resume paused job {resumable.paused_job_id}, "
+                    f"trying again on the next start: {e}"
+                )
+                continue
             except Exception as e:
                 logger.error(
                     f"Failed to resume paused job {resumable.paused_job_id}: {e}"

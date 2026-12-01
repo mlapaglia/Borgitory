@@ -8,13 +8,14 @@ clean architecture following the same pattern as other services in the applicati
 import asyncio
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import (
     Dict,
     Optional,
     List,
     AsyncGenerator,
-    Coroutine,
+    Set,
     TYPE_CHECKING,
 )
 
@@ -27,6 +28,8 @@ from borgitory.services.jobs.job_models import (
     JobManagerDependencies,
     BorgJob,
     BorgJobTask,
+    JobNotSavedError,
+    PAUSED_TASK_MESSAGE,
     TaskTypeEnum,
     TaskStatusEnum,
 )
@@ -83,12 +86,24 @@ WORK_TASK_TYPES = frozenset(
         TaskTypeEnum.CLOUD_SYNC,
     }
 )
+# Shutdown timings. With the executor's process timeouts and uvicorn's graceful
+# shutdown they must fit in the documented one-minute stop grace period
+# (test_shutdown_fits_in_stop_grace_period).
+# Time allowed for saving paused jobs, in all, before borg is interrupted
+PAUSE_SAVE_TIMEOUT = 5.0
 # How long paused jobs get to record how their interrupted task ended
-PAUSED_JOB_SETTLE_TIMEOUT = 5.0
-# Time allowed for saving paused jobs, in all, so a slow database cannot use up
-# the stop grace period before borg is interrupted
-PAUSE_SAVE_TIMEOUT = 10.0
-PAUSED_TASK_MESSAGE = "Interrupted by application shutdown; the job resumes on restart"
+PAUSED_JOB_SETTLE_TIMEOUT = 3.0
+# Time allowed for updating the saved pauses once the jobs have stopped
+PAUSE_UPDATE_TIMEOUT = 5.0
+
+
+@dataclass
+class _Pause:
+    """A job a shutdown paused, and whether that has been saved"""
+
+    resume_tasks: Optional[List[Dict[str, object]]]
+    # None while the first save is under way
+    saved: Optional[bool] = None
 
 
 def _remaining_task_definitions(job: BorgJob) -> Optional[List[Dict[str, object]]]:
@@ -164,6 +179,8 @@ class JobManager:
         self.jobs: Dict[uuid.UUID, BorgJob] = {}
         self._processes: Dict[uuid.UUID, asyncio.subprocess.Process] = {}
         self._job_tasks = BackgroundTaskSet("JobManager")
+        # Pause writes still running when shutdown stopped waiting for them
+        self._pending_pause_writes: Set["asyncio.Future[None]"] = set()
 
         self._initialized = False
         self._shutdown_requested = False
@@ -452,7 +469,13 @@ class JobManager:
                 check_config_id=_check_config_id_of(task_definitions),
             )
 
-            await self.database_manager.create_database_job(db_job_data)
+            if await self.database_manager.create_database_job(db_job_data) is None:
+                # Not run without a record: nothing would show it ran, and a job
+                # resumed after a shutdown would lose its tasks if this one fails
+                del self.jobs[job_id]
+                raise JobNotSavedError(
+                    f"Job {job_id} could not be saved to the database"
+                )
 
             try:
                 await self.database_manager.save_job_tasks(job_id, job.tasks)
@@ -481,6 +504,9 @@ class JobManager:
         # Update job status in database
         if self.database_manager:
             await self.database_manager.update_job_status(job.id, JobStatusEnum.RUNNING)
+        if self._is_paused(job):
+            # A shutdown paused it while its status was being saved
+            return
 
         self.event_broadcaster.broadcast_event(
             EventType.JOB_STATUS_CHANGED,
@@ -1164,101 +1190,128 @@ class JobManager:
         processes are then interrupted: borg checkpoints and releases the
         repository lock, so the next start does not find the repository locked.
         Once the jobs have stopped, the saved pauses are brought up to date with
-        any task that finished in the meantime.
+        any task that finished in the meantime, and pauses that could not be
+        saved are saved again.
+
+        Database writes are waited for with a time limit but not cancelled: a
+        locked SQLite write can take seconds to cancel, which would delay
+        interrupting borg.
         """
         # Select and pause in one pass, with no await in between, so a job cannot
         # finish after being selected and still be marked paused
-        pauses: Dict[uuid.UUID, Optional[List[Dict[str, object]]]] = {}
+        pauses: Dict[uuid.UUID, _Pause] = {}
         for job in self.jobs.values():
             if job.status in ACTIVE_JOB_STATUSES:
-                pauses[job.id] = _remaining_task_definitions(job)
+                pauses[job.id] = _Pause(_remaining_task_definitions(job))
                 job.status = JobStatusEnum.PAUSED
         if not pauses:
             return
 
         logger.info(f"Pausing {len(pauses)} active job(s) for shutdown")
-        await self._within_pause_save_timeout(
-            self._save_pauses(pauses), "Saving paused jobs"
-        )
+        saving = asyncio.ensure_future(self._save_pauses(pauses))
+        await self._wait_for_pause_writes(saving, PAUSE_SAVE_TIMEOUT, "Saving")
 
         await self.executor.interrupt_running_processes(
             timeout=self.config.shutdown_timeout
         )
         await self._job_tasks.wait_all(timeout=PAUSED_JOB_SETTLE_TIMEOUT)
 
-        await self._within_pause_save_timeout(
-            self._update_saved_pauses(pauses), "Updating paused jobs"
-        )
+        updating = asyncio.ensure_future(self._update_saved_pauses(pauses))
+        await self._wait_for_pause_writes(updating, PAUSE_UPDATE_TIMEOUT, "Updating")
 
-    @staticmethod
-    async def _within_pause_save_timeout(
-        saving: Coroutine[object, object, None], what: str
+    async def _wait_for_pause_writes(
+        self, writes: "asyncio.Future[None]", timeout: float, what: str
     ) -> None:
-        try:
-            await asyncio.wait_for(saving, timeout=PAUSE_SAVE_TIMEOUT)
-        except asyncio.TimeoutError:
+        done, _ = await asyncio.wait({writes}, timeout=timeout)
+        if not done:
+            # Kept referenced; it may still finish before the process exits
+            self._pending_pause_writes.add(writes)
             logger.error(
-                f"{what} did not finish within {PAUSE_SAVE_TIMEOUT:.0f}s; a job whose "
+                f"{what} paused jobs did not finish within {timeout:g}s; a job whose "
                 "pause was not saved is marked failed on restart and its lock released"
             )
 
-    async def _save_pauses(
-        self, pauses: Dict[uuid.UUID, Optional[List[Dict[str, object]]]]
-    ) -> None:
-        for job_id, resume_tasks in pauses.items():
-            saved = False
-            if self.database_manager:
-                try:
-                    saved = await self.database_manager.mark_job_paused(
-                        job_id, resume_tasks
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to save pause of job {job_id}: {e}")
-            if not saved:
-                logger.error(
-                    f"Pause of job {job_id} was not saved; it is marked failed on "
-                    "restart and its lock released"
-                )
-            elif resume_tasks:
+    async def _save_pauses(self, pauses: Dict[uuid.UUID, "_Pause"]) -> None:
+        for job_id, pause in pauses.items():
+            pause.saved = await self._save_pause(job_id, pause.resume_tasks)
+            if not pause.saved:
+                logger.error(f"Pause of job {job_id} was not saved; trying again later")
+            elif pause.resume_tasks:
                 logger.info(
-                    f"Paused job {job_id}: {len(resume_tasks)} task(s) will resume on restart"
+                    f"Paused job {job_id}: {len(pause.resume_tasks)} task(s) will resume on restart"
                 )
             else:
                 logger.info(f"Paused job {job_id}: it cannot be resumed")
 
-    async def _update_saved_pauses(
-        self, pauses: Dict[uuid.UUID, Optional[List[Dict[str, object]]]]
-    ) -> None:
-        """Bring the saved pauses up to date with tasks that finished while the
-        jobs were being paused, so those do not run again on restart."""
+    async def _save_pause(
+        self, job_id: uuid.UUID, resume_tasks: Optional[List[Dict[str, object]]]
+    ) -> bool:
         if not self.database_manager:
-            return
-        for job_id, saved_resume_tasks in pauses.items():
-            job = self.jobs.get(job_id)
-            if job is None or not self._is_paused(job):
-                continue
-            try:
-                if job.tasks and all(
-                    task.status in (TaskStatusEnum.COMPLETED, TaskStatusEnum.SKIPPED)
-                    for task in job.tasks
-                ):
-                    # Its last task finished while it was being paused
-                    job.status = JobStatusEnum.COMPLETED
-                    job.completed_at = now_utc()
-                    await self.database_manager.update_job_status(
-                        job.id, job.status, job.completed_at
-                    )
-                    logger.info(f"Job {job.id} finished while being paused")
-                    continue
+            return False
+        try:
+            return await self.database_manager.mark_job_paused(job_id, resume_tasks)
+        except Exception as e:
+            logger.error(f"Failed to save pause of job {job_id}: {e}")
+            return False
 
-                resume_tasks = _remaining_task_definitions(job)
-                if resume_tasks is not None and resume_tasks != saved_resume_tasks:
-                    await self.database_manager.mark_job_paused(job.id, resume_tasks)
-                    logger.info(
-                        f"Paused job {job.id}: now {len(resume_tasks)} task(s) to resume"
+    async def _save_completed(self, job: BorgJob) -> bool:
+        if not self.database_manager or job.completed_at is None:
+            return False
+        try:
+            return await self.database_manager.update_job_status(
+                job.id, JobStatusEnum.COMPLETED, job.completed_at
+            )
+        except Exception as e:
+            logger.error(f"Failed to save completion of job {job.id}: {e}")
+            return False
+
+    async def _update_saved_pauses(self, pauses: Dict[uuid.UUID, "_Pause"]) -> None:
+        """Once the paused jobs have stopped, bring their saved pauses up to date.
+
+        Tasks that finished while the jobs were being paused are not run again on
+        restart; a job whose last task finished is recorded as completed; and a
+        pause that could not be saved (the job's record may not have been created
+        yet) is saved again. A job whose first save is still under way is left to
+        it, as two writes for one job could commit in either order.
+        """
+        for job_id, pause in pauses.items():
+            job = self.jobs.get(job_id)
+            if job is None or not self._is_paused(job) or pause.saved is None:
+                continue
+
+            if job.tasks and all(
+                task.status in (TaskStatusEnum.COMPLETED, TaskStatusEnum.SKIPPED)
+                for task in job.tasks
+            ):
+                # Its last task finished while it was being paused
+                job.status = JobStatusEnum.COMPLETED
+                job.completed_at = now_utc()
+                if await self._save_completed(job) or await self._save_completed(job):
+                    logger.info(f"Job {job.id} finished while being paused")
+                else:
+                    logger.error(
+                        f"Job {job.id} finished while being paused, but that could not "
+                        "be saved; its last tasks may run again on restart"
                     )
-            except Exception as e:
-                logger.error(f"Failed to update pause of job {job_id}: {e}")
+                continue
+
+            # None while a task that failed has not yet been recorded as interrupted
+            resume_tasks = _remaining_task_definitions(job) or pause.resume_tasks
+            if pause.saved and resume_tasks == pause.resume_tasks:
+                continue
+            if await self._save_pause(job.id, resume_tasks) or await self._save_pause(
+                job.id, resume_tasks
+            ):
+                pause.saved = True
+                pause.resume_tasks = resume_tasks
+                logger.info(
+                    f"Paused job {job.id}: now {len(resume_tasks or [])} task(s) to resume"
+                )
+            else:
+                logger.error(
+                    f"Pause of job {job.id} could not be saved; it is marked failed on "
+                    "restart and its lock released"
+                )
 
     async def shutdown(self) -> None:
         """Shutdown the job manager, pausing active jobs so they resume on restart"""
