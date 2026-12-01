@@ -29,9 +29,9 @@ anyio==4.16.0 \
     #   sse-starlette
     #   starlette
     #   watchfiles
-apprise==2.2.0 \
-    --hash=sha256:711382b7c366e575276863da72f5473e34db1735a9980f6df464b337a8003ebc \
-    --hash=sha256:deac7647c02463f5398f3f5dbba965031a1507adf1b4348ccf5e53e8f0528f51
+apprise==2.3.0 \
+    --hash=sha256:359b37320cb7cd169a57a475346bfeaccdb5074b307c6abaa3af7b62790b1b52 \
+    --hash=sha256:48988cec2fbcead2ada2cdbce01de62703324c79c1d163433b9902616f2f409e
     # via borgitory (pyproject.toml)
 apscheduler==3.11.3 \
     --hash=sha256:bbeb2ec02d23d3c06a6c07ed7f0f3939ada6680eb121fae809a69bb42c537a30 \
