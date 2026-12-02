@@ -18,6 +18,7 @@ from borgitory.models.job_results import JobStatusEnum
 from borgitory.services.jobs import job_executor as job_executor_module
 from borgitory.services.jobs import job_manager as job_manager_module
 from borgitory.services.jobs.job_database_manager import JobDatabaseManager
+from borgitory.utils.background_tasks import SHUTDOWN_CANCEL_TIMEOUT
 from borgitory.protocols.job_protocols import TaskDefinition
 from borgitory.services.jobs.job_manager import (
     JobManager,
@@ -513,6 +514,136 @@ class TestSavedPauses:
 
         assert job_manager.jobs == {}
 
+    async def test_task_skipped_while_pausing_is_not_resumed(
+        self, job_manager: JobManager
+    ) -> None:
+        job = _job_with_statuses(
+            [TaskStatusEnum.COMPLETED] * 4 + [TaskStatusEnum.RUNNING]
+        )
+        job_manager.jobs[job.id] = job
+        notification = job.tasks[4]
+
+        async def notification_skipped_while_saving(
+            job_id: uuid.UUID, resume_tasks: object
+        ) -> bool:
+            # Its configuration was disabled, so the executor skipped it
+            notification.status = TaskStatusEnum.SKIPPED
+            await job_manager._save_paused_job_tasks(job, notification)
+            return True
+
+        update_job_status = AsyncMock(return_value=True)
+        job_manager.database_manager.mark_job_paused = AsyncMock(  # type: ignore[method-assign]
+            side_effect=notification_skipped_while_saving
+        )
+        job_manager.database_manager.update_job_status = update_job_status  # type: ignore[method-assign]
+
+        await job_manager.shutdown()
+
+        assert notification.status == TaskStatusEnum.SKIPPED
+        assert job.status == JobStatusEnum.COMPLETED
+        assert update_job_status.await_args is not None
+        assert update_job_status.await_args.args[1] == JobStatusEnum.COMPLETED
+
+    async def test_failure_before_interrupt_is_kept(
+        self, job_manager: JobManager
+    ) -> None:
+        job = _job_with_statuses(
+            [TaskStatusEnum.COMPLETED, TaskStatusEnum.RUNNING]
+            + [TaskStatusEnum.PENDING] * 3
+        )
+        job_manager.jobs[job.id] = job
+        backup = job.tasks[1]
+        backup_failed = asyncio.Event()
+
+        async def borg_fails_while_saving(
+            job_id: uuid.UUID, resume_tasks: object
+        ) -> bool:
+            if not backup_failed.is_set():
+                # Borg fails on its own before the shutdown signals it, and the
+                # job records that before the pause is saved
+                backup.status = TaskStatusEnum.FAILED
+                backup.error = "Repository does not exist"
+                backup_failed.set()
+                await job_manager._save_paused_job_tasks(job, backup)
+            return True
+
+        mark_job_paused = AsyncMock(side_effect=borg_fails_while_saving)
+        job_manager.database_manager.mark_job_paused = mark_job_paused  # type: ignore[method-assign]
+
+        await job_manager.shutdown()
+
+        assert backup.status == TaskStatusEnum.FAILED
+        assert backup.error == "Repository does not exist"
+        # The plan saved first is replaced: the job is not resumed
+        assert mark_job_paused.await_args_list[-1].args == (job.id, None)
+
+    async def test_failure_after_interrupt_is_resumed(
+        self, job_manager: JobManager
+    ) -> None:
+        job = _job_with_statuses(
+            [TaskStatusEnum.COMPLETED, TaskStatusEnum.RUNNING]
+            + [TaskStatusEnum.PENDING] * 3
+        )
+        job_manager.jobs[job.id] = job
+        backup = job.tasks[1]
+
+        async def borg_exits_on_sigint(timeout: float = 30.0) -> int:
+            backup.status = TaskStatusEnum.FAILED
+            backup.error = "Got Ctrl-C / SIGINT"
+            await job_manager._save_paused_job_tasks(job, backup)
+            return 1
+
+        job_manager.database_manager.mark_job_paused = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        job_manager.executor.interrupt_running_processes = borg_exits_on_sigint  # type: ignore[method-assign]
+
+        await job_manager.shutdown()
+
+        assert backup.status == TaskStatusEnum.STOPPED
+        assert backup.error == PAUSED_TASK_MESSAGE
+
+    async def test_job_saved_while_shutdown_pauses_is_paused_after_saving(
+        self, job_manager: JobManager
+    ) -> None:
+        inserting = asyncio.Event()
+        finish_inserting = asyncio.Event()
+
+        async def slow_insert(*args: object) -> uuid.UUID:
+            inserting.set()
+            await finish_inserting.wait()
+            return uuid.uuid4()
+
+        saved_pauses: List[uuid.UUID] = []
+
+        async def mark_job_paused(job_id: uuid.UUID, resume_tasks: object) -> bool:
+            # Only once its record exists
+            if not finish_inserting.is_set():
+                return False
+            saved_pauses.append(job_id)
+            return True
+
+        run_backup = AsyncMock()
+        db = job_manager.database_manager
+        db.create_database_job = AsyncMock(side_effect=slow_insert)  # type: ignore[method-assign]
+        db.save_job_tasks = AsyncMock()  # type: ignore[method-assign]
+        db.mark_job_paused = AsyncMock(side_effect=mark_job_paused)  # type: ignore[method-assign]
+        job_manager.backup_executor.execute_backup_task = run_backup  # type: ignore[method-assign]
+
+        creating = asyncio.create_task(
+            job_manager.create_composite_job(
+                job_type="Scheduled Backup",
+                task_definitions=_definitions(),
+                repository=Mock(id=1),
+            )
+        )
+        await inserting.wait()
+        # Shutdown runs, and gives up saving the pause, before the record exists
+        await job_manager.shutdown()
+        finish_inserting.set()
+        job_id = await creating
+
+        assert saved_pauses == [job_id]
+        run_backup.assert_not_called()
+
 
 async def test_locked_database_does_not_delay_interrupt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -590,6 +721,8 @@ def test_shutdown_fits_in_stop_grace_period() -> None:
         + job_executor_module.KILL_TIMEOUT
         + job_manager_module.PAUSED_JOB_SETTLE_TIMEOUT
         + job_manager_module.PAUSE_UPDATE_TIMEOUT
+        # Job coroutines, the queue's tasks and the application's tasks
+        + 3 * SHUTDOWN_CANCEL_TIMEOUT
     )
     # The README and docker-compose.yml give a one-minute stop grace period;
     # keep a few seconds for the rest of the application shutdown

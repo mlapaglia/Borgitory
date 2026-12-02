@@ -126,6 +126,8 @@ Docker gives a container 10 seconds to stop before killing it, which may not be 
 
 A job that already had a failed task, or that was interrupted by a crash rather than a stop, is not resumed; it is marked as failed and its repository lock is released.
 
+On startup Borgitory breaks the lock of every repository an interrupted job was using, since a borg process that was killed leaves its lock behind. This assumes Borgitory is the only client using those repositories while it starts: do not share a repository with another machine that may be running borg against it at the same time.
+
 ### Development with Docker
 
 `docker-compose.yml` runs the production image. To attach a debugger, layer the development override, which builds the `dev` image target and publishes debugpy on `127.0.0.1:5678` only:

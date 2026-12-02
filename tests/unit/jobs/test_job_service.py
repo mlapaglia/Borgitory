@@ -33,6 +33,7 @@ from borgitory.models.schemas import (
     CheckType,
 )
 from borgitory.models.enums import JobType
+from borgitory.services.jobs.job_models import JobNotSavedError
 
 
 class TestJobService:
@@ -175,6 +176,45 @@ class TestJobService:
         task_definitions = call_args.kwargs["task_definitions"]
         assert [task.type for task in task_definitions] == ["check"]
         assert task_definitions[0].parameters["check_type"] == "full"
+
+    async def test_job_that_could_not_be_saved_is_reported(
+        self, test_db: AsyncSession
+    ) -> None:
+        repository = Repository()
+        repository.name = "test-repo"
+        repository.path = "/tmp/test-repo"
+        repository.set_passphrase("test-passphrase")
+        test_db.add(repository)
+        await test_db.commit()
+        self.mock_job_manager.create_composite_job.side_effect = JobNotSavedError(
+            "disk I/O error"
+        )
+
+        backup = await self.job_service.create_backup_job(
+            db=test_db,
+            backup_request=BackupRequest(
+                repository_id=repository.id,
+                source_paths=["/data"],
+                compression=CompressionType.LZ4,
+            ),
+            job_type=JobType.MANUAL_BACKUP,
+        )
+        prune = await self.job_service.create_prune_job(
+            test_db,
+            PruneRequest(
+                repository_id=repository.id,
+                strategy=PruneStrategy.SIMPLE,
+                keep_within_days=7,
+            ),
+        )
+        check = await self.job_service.create_check_job(
+            test_db,
+            CheckRequest(repository_id=repository.id, check_type=CheckType.FULL),
+        )
+
+        for result in (backup, prune, check):
+            assert isinstance(result, JobCreationError)
+            assert result.error_code == "JOB_NOT_SAVED"
 
     async def test_create_backup_job_repository_not_found(
         self, test_db: AsyncSession

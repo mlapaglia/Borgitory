@@ -16,6 +16,11 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+# How long application shutdown waits for cancelled tasks; by then jobs have been
+# paused and their processes stopped, so cancellation should be immediate
+SHUTDOWN_CANCEL_TIMEOUT = 1.0
+
+
 class BackgroundTaskSet:
     def __init__(self, owner: str) -> None:
         self._owner = owner

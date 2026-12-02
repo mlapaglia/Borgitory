@@ -20,7 +20,7 @@ from typing import (
 )
 
 from borgitory.models.job_results import JobStatusEnum, JobStatus, JobTypeEnum
-from borgitory.utils.background_tasks import BackgroundTaskSet
+from borgitory.utils.background_tasks import BackgroundTaskSet, SHUTDOWN_CANCEL_TIMEOUT
 from borgitory.utils.datetime_utils import now_utc
 from borgitory.protocols.job_protocols import TaskDefinition
 from borgitory.services.jobs.job_models import (
@@ -94,7 +94,7 @@ PAUSE_SAVE_TIMEOUT = 5.0
 # How long paused jobs get to record how their interrupted task ended
 PAUSED_JOB_SETTLE_TIMEOUT = 3.0
 # Time allowed for updating the saved pauses once the jobs have stopped
-PAUSE_UPDATE_TIMEOUT = 5.0
+PAUSE_UPDATE_TIMEOUT = 3.0
 
 
 @dataclass
@@ -179,6 +179,11 @@ class JobManager:
         self.jobs: Dict[uuid.UUID, BorgJob] = {}
         self._processes: Dict[uuid.UUID, asyncio.subprocess.Process] = {}
         self._job_tasks = BackgroundTaskSet("JobManager")
+        # Set once shutdown starts signalling processes: a task failing after that
+        # may have been stopped by the shutdown
+        self._processes_interrupted = False
+        # Paused jobs whose coroutine has recorded how its tasks ended
+        self._settled_paused_jobs: Set[uuid.UUID] = set()
         # Pause writes still running when shutdown stopped waiting for them
         self._pending_pause_writes: Set["asyncio.Future[None]"] = set()
 
@@ -485,6 +490,14 @@ class JobManager:
 
         self.output_manager.create_job_output(job_id)
 
+        if self._shutdown_requested or self._is_paused(job):
+            # Shutdown began while the job was being saved; its pause may have
+            # been saved before the job's record existed, so save it here
+            job.status = JobStatusEnum.PAUSED
+            self._settled_paused_jobs.add(job.id)
+            await self._save_pause(job.id, _remaining_task_definitions(job))
+            return job_id
+
         self._job_tasks.spawn(self._execute_composite_job(job), name=f"job-{job.id}")
 
         self.event_broadcaster.broadcast_event(
@@ -783,21 +796,38 @@ class JobManager:
         self, job: BorgJob, interrupted_task: Optional[BorgJobTask] = None
     ) -> None:
         """Record the tasks of a job a shutdown paused; the job's own status is
-        already saved as paused."""
-        if (
-            interrupted_task is not None
-            and interrupted_task.status != TaskStatusEnum.COMPLETED
+        already saved as paused.
+
+        The task the shutdown interrupted is recorded as stopped, to run again on
+        resume. A task that finished, was skipped, or failed before the shutdown
+        signalled any process keeps its outcome.
+        """
+        self._settled_paused_jobs.add(job.id)
+        if interrupted_task is not None and interrupted_task.status not in (
+            TaskStatusEnum.COMPLETED,
+            TaskStatusEnum.SKIPPED,
         ):
-            interrupted_task.status = TaskStatusEnum.STOPPED
-            interrupted_task.error = PAUSED_TASK_MESSAGE
-            interrupted_task.completed_at = now_utc()
-            interrupted_task.output_lines.append(PAUSED_TASK_MESSAGE)
+            # One that failed before any process was signalled failed on its own;
+            # resuming it would hide the failure
+            failed_on_its_own = (
+                interrupted_task.status == TaskStatusEnum.FAILED
+                and not self._processes_interrupted
+            )
+            if not failed_on_its_own:
+                self._mark_interrupted(interrupted_task)
 
         if self.database_manager:
             try:
                 await self.database_manager.save_job_tasks(job.id, job.tasks)
             except Exception as e:
                 logger.error(f"Failed to save tasks of paused job {job.id}: {e}")
+
+    @staticmethod
+    def _mark_interrupted(interrupted_task: BorgJobTask) -> None:
+        interrupted_task.status = TaskStatusEnum.STOPPED
+        interrupted_task.error = PAUSED_TASK_MESSAGE
+        interrupted_task.completed_at = now_utc()
+        interrupted_task.output_lines.append(PAUSED_TASK_MESSAGE)
 
     async def _execute_task_with_executor(
         self, job: BorgJob, task: BorgJobTask, task_index: int
@@ -1211,6 +1241,7 @@ class JobManager:
         saving = asyncio.ensure_future(self._save_pauses(pauses))
         await self._wait_for_pause_writes(saving, PAUSE_SAVE_TIMEOUT, "Saving")
 
+        self._processes_interrupted = True
         await self.executor.interrupt_running_processes(
             timeout=self.config.shutdown_timeout
         )
@@ -1295,8 +1326,11 @@ class JobManager:
                     )
                 continue
 
-            # None while a task that failed has not yet been recorded as interrupted
-            resume_tasks = _remaining_task_definitions(job) or pause.resume_tasks
+            resume_tasks = _remaining_task_definitions(job)
+            if resume_tasks is None and job.id not in self._settled_paused_jobs:
+                # A task failed and the job has not yet recorded whether the
+                # shutdown caused it: keep the plan saved when it was paused
+                resume_tasks = pause.resume_tasks
             if pause.saved and resume_tasks == pause.resume_tasks:
                 continue
             if await self._save_pause(job.id, resume_tasks) or await self._save_pause(
@@ -1324,7 +1358,7 @@ class JobManager:
             logger.error(f"Failed to pause active jobs: {e}")
 
         # Stop job coroutines that are still running (composite jobs, etc.)
-        await self._job_tasks.cancel_all()
+        await self._job_tasks.cancel_all(timeout=SHUTDOWN_CANCEL_TIMEOUT)
 
         # Shutdown modules
         if self.queue_manager:

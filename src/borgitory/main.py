@@ -42,7 +42,7 @@ from borgitory.dependencies import (
     get_job_manager_singleton,
     get_scheduler_service_singleton,
 )
-from borgitory.utils.background_tasks import background_tasks
+from borgitory.utils.background_tasks import SHUTDOWN_CANCEL_TIMEOUT, background_tasks
 
 logging.basicConfig(
     level=logging.INFO,
@@ -96,7 +96,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # Only shut down the job manager if something created it
         if get_job_manager_singleton.cache_info().currsize:
             await get_job_manager_singleton().shutdown()
-        await background_tasks.cancel_all()
+        await background_tasks.cancel_all(timeout=SHUTDOWN_CANCEL_TIMEOUT)
     except Exception as e:
         logger.error(f"Lifespan error: {e}")
         import traceback

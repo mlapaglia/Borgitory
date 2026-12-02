@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 import uuid
 
-from borgitory.utils.background_tasks import BackgroundTaskSet
+from borgitory.utils.background_tasks import BackgroundTaskSet, SHUTDOWN_CANCEL_TIMEOUT
 from borgitory.utils.datetime_utils import now_utc
 
 logger = logging.getLogger(__name__)
@@ -381,7 +381,7 @@ class JobQueueManager:
         """Shutdown queue processors and clean up"""
         logger.info("Shutting down job queue manager")
         self._shutdown_requested = True
-        await self._tasks.cancel_all()
+        await self._tasks.cancel_all(timeout=SHUTDOWN_CANCEL_TIMEOUT)
         self._queue_processors_started = False
 
         # Clear queues
