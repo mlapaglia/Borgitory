@@ -48,7 +48,7 @@ class JobStatus:
             return cls(JobStatusType.RUNNING, "bg-blue-100 text-blue-800", "⟳")
         elif status_lower == "pending":
             return cls(JobStatusType.PENDING, "bg-yellow-100 text-yellow-800", "◦")
-        elif status_lower == "skipped":
+        elif status_lower in ("skipped", "stopped", "cancelled", "paused"):
             return cls(JobStatusType.CANCELLED, "bg-gray-100 text-gray-600", "⊘")
         else:
             return cls(JobStatusType.UNKNOWN, "bg-gray-100 text-gray-800", "?")

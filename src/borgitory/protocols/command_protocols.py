@@ -139,3 +139,7 @@ class ProcessExecutorProtocol(Protocol):
     ) -> bool:
         """Terminate a process gracefully."""
         ...
+
+    async def interrupt_running_processes(self, timeout: float = 30.0) -> int:
+        """Interrupt (SIGINT) all running processes and wait for them to exit."""
+        ...

@@ -228,6 +228,10 @@ class Job(Base):
     )  # 'simple', 'composite'
     total_tasks: Mapped[int] = mapped_column(Integer, default=1)
     completed_tasks: Mapped[int] = mapped_column(Integer, default=0)
+    # Task definitions to run again on startup, recorded when a shutdown pauses the job
+    resume_tasks: Mapped[list[dict[str, object]] | None] = mapped_column(
+        JSON, nullable=True
+    )
 
     repository: Mapped["Repository"] = relationship("Repository", back_populates="jobs")
     cloud_backup_config: Mapped["CloudSyncConfig"] = relationship("CloudSyncConfig")

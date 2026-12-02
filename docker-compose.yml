@@ -1,6 +1,8 @@
 services:
   borgitory:
     build: .
+    # Time for running backups to pause cleanly (checkpoint, release locks) on stop
+    stop_grace_period: 1m
     cap_add:
       - SYS_ADMIN
     devices:

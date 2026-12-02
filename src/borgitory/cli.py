@@ -11,6 +11,13 @@ from dotenv import load_dotenv
 from importlib.metadata import version
 
 
+# Seconds open requests get to finish on shutdown. Live views hold their
+# streaming responses open indefinitely, and the application shutdown (which
+# pauses running jobs and releases their repository locks) only starts once
+# requests are done, so this must stay well inside a container's stop timeout.
+GRACEFUL_SHUTDOWN_TIMEOUT = 3
+
+
 def get_version() -> str:
     """Get the current version of borgitory."""
     return version("borgitory")
@@ -37,7 +44,12 @@ def start_server(
 
     print(f"Starting Borgitory server on {host}:{port}")
     uvicorn.run(
-        "borgitory.main:app", host=host, port=port, reload=reload, log_level=log_level
+        "borgitory.main:app",
+        host=host,
+        port=port,
+        reload=reload,
+        log_level=log_level,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT,
     )
 
 

@@ -16,6 +16,11 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
+# How long application shutdown waits for cancelled tasks; by then jobs have been
+# paused and their processes stopped, so cancellation should be immediate
+SHUTDOWN_CANCEL_TIMEOUT = 1.0
+
+
 class BackgroundTaskSet:
     def __init__(self, owner: str) -> None:
         self._owner = owner
@@ -44,6 +49,12 @@ class BackgroundTaskSet:
 
     def __len__(self) -> int:
         return len(self._tasks)
+
+    async def wait_all(self, timeout: float) -> None:
+        """Wait (bounded) for all pending tasks to finish, without cancelling them."""
+        pending = [t for t in self._tasks if not t.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
 
     async def cancel_all(self, timeout: float = 10.0) -> None:
         """Cancel all pending tasks and wait (bounded) for them to finish."""

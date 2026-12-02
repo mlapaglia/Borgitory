@@ -1124,6 +1124,24 @@ def get_recovery_service(
     )
 
 
+def get_recovery_service_for_startup() -> RecoveryService:
+    """
+    Create the RecoveryService run on application startup.
+
+    Resolves its dependencies directly, since it runs outside a request: called
+    directly, get_recovery_service would get a Depends object as its command
+    executor. Includes the job manager so jobs paused by a shutdown resume.
+    """
+    command_executor = get_command_executor(
+        get_wsl_command_executor(), get_platform_service()
+    )
+    return RecoveryService(
+        command_executor=command_executor,
+        session_maker=async_session_maker,
+        job_manager=get_job_manager_singleton(),
+    )
+
+
 RequestScopedRecoveryService = Annotated[RecoveryService, Depends(get_recovery_service)]
 RecoveryServiceDep = RequestScopedRecoveryService
 

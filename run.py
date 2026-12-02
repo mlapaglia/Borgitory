@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
+from borgitory.cli import GRACEFUL_SHUTDOWN_TIMEOUT  # noqa: E402
+
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 TAILWIND_CSS = os.path.join(
     REPO_ROOT, "src", "borgitory", "static", "css", "tailwind.css"
@@ -44,5 +46,10 @@ if __name__ == "__main__":
 
     print("Starting Borgitory development server on port 8000")
     uvicorn.run(
-        "borgitory.main:app", host="0.0.0.0", port=8000, reload=False, log_level="info"
+        "borgitory.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=False,
+        log_level="info",
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT,
     )

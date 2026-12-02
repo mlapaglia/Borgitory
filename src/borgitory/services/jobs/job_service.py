@@ -7,7 +7,7 @@ from sqlalchemy.orm import joinedload
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from borgitory.models.database import Repository, Job
+from borgitory.models.database import Repository, Job, Schedule
 from borgitory.models.schemas import BackupRequest, PruneRequest, CheckRequest
 from borgitory.models.enums import JobType
 from borgitory.models.job_results import (
@@ -27,7 +27,8 @@ from borgitory.models.job_results import (
     JobStatusEnum,
     JobTypeEnum,
 )
-from borgitory.protocols.job_protocols import JobManagerProtocol
+from borgitory.protocols.job_protocols import JobManagerProtocol, TaskDefinition
+from borgitory.services.jobs.job_models import JobNotSavedError
 from borgitory.services.task_definition_builder import TaskDefinitionBuilder
 
 logger = logging.getLogger(__name__)
@@ -157,15 +158,13 @@ class JobService:
         )
 
         # Create composite job using unified manager
-        job_id = await self.job_manager.create_composite_job(
+        return await self._start_composite_job(
             job_type=job_type,
             task_definitions=task_definitions,
             repository=repository,
             schedule=None,  # No schedule for manual backups
             cloud_sync_config_id=backup_request.cloud_sync_config_id,
         )
-
-        return JobCreationResult(job_id=job_id, status="started")
 
     async def create_prune_job(
         self, db: AsyncSession, prune_request: PruneRequest
@@ -185,14 +184,12 @@ class JobService:
         task_definitions = [task_def]
 
         # Create composite job using unified manager
-        job_id = await self.job_manager.create_composite_job(
+        return await self._start_composite_job(
             job_type=JobType.PRUNE,
             task_definitions=task_definitions,
             repository=repository,
             schedule=None,
         )
-
-        return JobCreationResult(job_id=job_id, status="started")
 
     async def create_check_job(
         self, db: AsyncSession, check_request: CheckRequest
@@ -231,13 +228,35 @@ class JobService:
         task_definitions = [task_def]
 
         # Create composite job using unified manager
-        job_id = await self.job_manager.create_composite_job(
+        return await self._start_composite_job(
             job_type=JobType.CHECK,
             task_definitions=task_definitions,
             repository=repository,
             schedule=None,
         )
 
+    async def _start_composite_job(
+        self,
+        job_type: str,
+        task_definitions: List[TaskDefinition],
+        repository: Repository,
+        schedule: Optional[Schedule] = None,
+        cloud_sync_config_id: Optional[int] = None,
+    ) -> JobCreationResponse:
+        try:
+            job_id = await self.job_manager.create_composite_job(
+                job_type=job_type,
+                task_definitions=task_definitions,
+                repository=repository,
+                schedule=schedule,
+                cloud_sync_config_id=cloud_sync_config_id,
+            )
+        except JobNotSavedError as e:
+            logger.error(f"Job not started: {e}")
+            return JobCreationError(
+                error="The job could not be saved to the database, so it was not started",
+                error_code="JOB_NOT_SAVED",
+            )
         return JobCreationResult(job_id=job_id, status="started")
 
     async def list_jobs(

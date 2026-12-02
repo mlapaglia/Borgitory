@@ -41,6 +41,14 @@ class JobDatabaseManagerProtocol(Protocol):
         """Update job status in database"""
         ...
 
+    async def mark_job_paused(
+        self,
+        job_id: uuid.UUID,
+        resume_tasks: Optional[List[Dict[str, object]]],
+    ) -> bool:
+        """Mark a job paused by a shutdown, with the task definitions to resume"""
+        ...
+
     async def get_job_by_uuid(self, job_id: uuid.UUID) -> Optional[Dict[str, object]]:
         """Get job data by UUID"""
         ...

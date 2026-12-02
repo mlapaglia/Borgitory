@@ -37,12 +37,12 @@ from borgitory.api import (
 )
 from borgitory.dependencies import (
     get_db,
-    get_recovery_service,
+    get_recovery_service_for_startup,
     get_package_restoration_service_for_startup,
     get_job_manager_singleton,
     get_scheduler_service_singleton,
 )
-from borgitory.utils.background_tasks import background_tasks
+from borgitory.utils.background_tasks import SHUTDOWN_CANCEL_TIMEOUT, background_tasks
 
 logging.basicConfig(
     level=logging.INFO,
@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as e:
             logger.error(f"Package restoration failed during startup: {e}")
 
-        recovery_service = get_recovery_service()
+        recovery_service = get_recovery_service_for_startup()
         await recovery_service.recover_stale_jobs()
 
         scheduler_service = get_scheduler_service_singleton()
@@ -96,7 +96,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # Only shut down the job manager if something created it
         if get_job_manager_singleton.cache_info().currsize:
             await get_job_manager_singleton().shutdown()
-        await background_tasks.cancel_all()
+        await background_tasks.cancel_all(timeout=SHUTDOWN_CANCEL_TIMEOUT)
     except Exception as e:
         logger.error(f"Lifespan error: {e}")
         import traceback
