@@ -5,9 +5,10 @@ Tests for JobExecutor.interrupt_running_processes, with real processes
 import asyncio
 import signal
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional
 
 import pytest
+import pytest_asyncio
 
 from borgitory.services.jobs.job_executor import JobExecutor
 
@@ -37,6 +38,10 @@ IGNORES_SIGINT = (
 )
 
 
+# Processes the tests start, so none outlives a failing test
+_children: List[asyncio.subprocess.Process] = []
+
+
 class SubprocessCommandExecutor:
     async def create_subprocess(
         self,
@@ -47,9 +52,21 @@ class SubprocessCommandExecutor:
         stderr: Any = None,
         stdin: Any = None,
     ) -> asyncio.subprocess.Process:
-        return await asyncio.create_subprocess_exec(
+        process = await asyncio.create_subprocess_exec(
             *command, stdout=stdout, stderr=stderr, stdin=stdin, env=env, cwd=cwd
         )
+        _children.append(process)
+        return process
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def reap_children() -> AsyncGenerator[None, None]:
+    yield
+    for process in _children:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    _children.clear()
 
 
 @pytest.fixture
@@ -219,3 +236,47 @@ async def test_late_process_is_interrupted_only_once() -> None:
 
     assert running.returncode == 0
     assert late.returncode == 0
+
+
+async def test_late_process_ignoring_sigint_and_sigterm_is_killed_in_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("borgitory.services.jobs.job_executor.TERMINATE_TIMEOUT", 0.3)
+    monkeypatch.setattr("borgitory.services.jobs.job_executor.KILL_TIMEOUT", 0.3)
+    executor, command_executor, starting = await _start_slowly(
+        IGNORES_SIGINT_AND_SIGTERM
+    )
+
+    interrupting = asyncio.create_task(
+        executor.interrupt_running_processes(timeout=0.2)
+    )
+    # Created after the others were terminated, before they were killed
+    await asyncio.sleep(0.35)
+    command_executor.finish_creating.set()
+    late = await starting
+
+    # Killed at the shared deadline, before the shutdown stops waiting
+    assert await asyncio.wait_for(interrupting, timeout=5) == 1
+    assert late.returncode == -signal.SIGKILL
+
+
+async def test_process_created_after_shutdown_is_killed_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("borgitory.services.jobs.job_executor.TERMINATE_TIMEOUT", 0.1)
+    monkeypatch.setattr("borgitory.services.jobs.job_executor.KILL_TIMEOUT", 0.1)
+    executor, command_executor, starting = await _start_slowly(
+        IGNORES_SIGINT_AND_SIGTERM
+    )
+
+    interrupting = asyncio.create_task(
+        executor.interrupt_running_processes(timeout=0.1)
+    )
+    await asyncio.sleep(0.5)
+    command_executor.finish_creating.set()
+    late = await starting
+
+    # The kill is sent as it registers, not left to a task that may never run
+    await asyncio.wait_for(late.wait(), timeout=2)
+    assert late.returncode == -signal.SIGKILL
+    await interrupting

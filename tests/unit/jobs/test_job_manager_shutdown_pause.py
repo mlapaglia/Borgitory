@@ -644,6 +644,40 @@ class TestSavedPauses:
         assert saved_pauses == [job_id]
         run_backup.assert_not_called()
 
+    async def test_job_saved_during_shutdown_whose_pause_fails_is_refused(
+        self, job_manager: JobManager
+    ) -> None:
+        inserting = asyncio.Event()
+        finish_inserting = asyncio.Event()
+
+        async def slow_insert(*args: object) -> uuid.UUID:
+            inserting.set()
+            await finish_inserting.wait()
+            return uuid.uuid4()
+
+        run_backup = AsyncMock()
+        db = job_manager.database_manager
+        db.create_database_job = AsyncMock(side_effect=slow_insert)  # type: ignore[method-assign]
+        db.save_job_tasks = AsyncMock()  # type: ignore[method-assign]
+        db.mark_job_paused = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        job_manager.backup_executor.execute_backup_task = run_backup  # type: ignore[method-assign]
+
+        creating = asyncio.create_task(
+            job_manager.create_composite_job(
+                job_type="Manual Backup",
+                task_definitions=_definitions(),
+                repository=Mock(id=1),
+            )
+        )
+        await inserting.wait()
+        await job_manager.shutdown()
+        finish_inserting.set()
+
+        # Reported as not started, rather than as a job that would not resume
+        with pytest.raises(JobNotSavedError):
+            await creating
+        run_backup.assert_not_called()
+
 
 async def test_locked_database_does_not_delay_interrupt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

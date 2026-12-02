@@ -495,3 +495,26 @@ async def test_failed_resume_fails_the_task_the_shutdown_stopped(
         TaskStatusEnum.FAILED,
         TaskStatusEnum.FAILED,
     ]
+
+
+async def test_paused_job_with_a_failed_task_is_not_resumed(
+    session_maker: async_sessionmaker[AsyncSession], job_manager: Mock
+) -> None:
+    """Its plan can have been saved before the failure was recorded"""
+    repository_id = await _add_repository(session_maker)
+    job_id = await _add_job(
+        session_maker,
+        repository_id,
+        JobStatusEnum.PAUSED,
+        resume_tasks=[BACKUP, NOTIFY],
+        task_statuses=[TaskStatusEnum.FAILED, TaskStatusEnum.PENDING],
+    )
+    service = _service(session_maker, job_manager)
+
+    with patch.object(service, "_release_repository_lock", new_callable=AsyncMock):
+        await service.recover_stale_jobs()
+
+    job_manager.create_composite_job.assert_not_called()
+    job = await _job(session_maker, job_id)
+    assert job.status == JobStatusEnum.FAILED
+    assert job.resume_tasks is None

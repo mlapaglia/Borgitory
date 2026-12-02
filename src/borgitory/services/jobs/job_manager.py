@@ -495,7 +495,12 @@ class JobManager:
             # been saved before the job's record existed, so save it here
             job.status = JobStatusEnum.PAUSED
             self._settled_paused_jobs.add(job.id)
-            await self._save_pause(job.id, _remaining_task_definitions(job))
+            if not await self._save_pause(job.id, _remaining_task_definitions(job)):
+                # Neither shutdown nor this could save it: it would not resume
+                self.jobs.pop(job_id, None)
+                raise JobNotSavedError(
+                    f"Job {job_id} was created during shutdown and its pause could not be saved"
+                )
             return job_id
 
         self._job_tasks.spawn(self._execute_composite_job(job), name=f"job-{job.id}")

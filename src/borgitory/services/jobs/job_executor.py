@@ -42,8 +42,12 @@ class JobExecutor:
         self._running_processes: Set[asyncio.subprocess.Process] = set()
         # Set once a shutdown interrupts the running processes
         self._interrupting = False
-        # When the interrupted processes must have stopped before they are terminated
-        self._interrupt_deadline = 0.0
+        # Shared deadlines of a shutdown (event loop time): processes still
+        # running at the first are terminated, at the second killed, and the
+        # shutdown waits for them until the third
+        self._terminate_at = 0.0
+        self._kill_at = 0.0
+        self._stopped_by = 0.0
         # How the shutdown stops each process: interrupt, terminate, kill
         self._stops: Dict[asyncio.subprocess.Process, "asyncio.Task[None]"] = {}
         # Processes being created, which a shutdown waits for
@@ -166,34 +170,46 @@ class JobExecutor:
         return process.returncode is not None
 
     def _begin_stop(self, process: asyncio.subprocess.Process) -> None:
-        """Interrupt a process, once, and stop it for good if it does not exit"""
+        """Stop a process for the shutdown, signalling it once per stage.
+
+        Its first signal is sent here, at once: SIGINT, or for a process that
+        started after the others were already terminated or killed, the signal
+        they got. Later stages follow at the shutdown's shared deadlines.
+        """
         if process in self._stops or process.returncode is not None:
             return
-        self._interrupt(process)
+        now = asyncio.get_running_loop().time()
+        if now >= self._kill_at:
+            self._signal(process, "kill")
+        elif now >= self._terminate_at:
+            self._signal(process, "terminate")
+        else:
+            self._interrupt(process)
         self._stops[process] = asyncio.ensure_future(self._stop(process))
+
+    @staticmethod
+    def _signal(process: asyncio.subprocess.Process, how: str) -> None:
+        try:
+            if how == "kill":
+                process.kill()
+            else:
+                process.terminate()
+        except ProcessLookupError:
+            pass
 
     async def _stop(self, process: asyncio.subprocess.Process) -> None:
         loop = asyncio.get_running_loop()
-        # A process interrupted late gets what is left of the time the others got
-        interrupt_window = max(0.0, self._interrupt_deadline - loop.time())
-        if await self._exits_within(process, interrupt_window):
-            return
-
-        if sys.platform != "win32":
+        if loop.time() < self._terminate_at:
+            if await self._exits_within(process, self._terminate_at - loop.time()):
+                return
             logger.warning(f"Process {process.pid} did not stop on SIGINT, terminating")
-            try:
-                process.terminate()
-            except ProcessLookupError:
+            self._signal(process, "terminate")
+        if loop.time() < self._kill_at:
+            if await self._exits_within(process, self._kill_at - loop.time()):
                 return
-            if await self._exits_within(process, TERMINATE_TIMEOUT):
-                return
-
-        logger.warning(f"Process {process.pid} still running, killing")
-        try:
-            process.kill()
-        except ProcessLookupError:
-            return
-        await self._exits_within(process, KILL_TIMEOUT)
+            logger.warning(f"Process {process.pid} still running, killing")
+            self._signal(process, "kill")
+        await self._exits_within(process, max(0.0, self._stopped_by - loop.time()))
 
     async def interrupt_running_processes(self, timeout: float = 30.0) -> int:
         """Interrupt every running process started by this executor and wait for them to exit.
@@ -206,16 +222,18 @@ class JobExecutor:
         still running after that are killed.
 
         No new process is started from then on. A process still being created is
-        interrupted as soon as it starts and stopped the same way, within the
-        same time limits, and the shutdown waits for it too.
+        stopped as soon as it starts, at the same deadlines as the others (it is
+        killed at once if it starts after they were), and the shutdown waits for
+        it too.
 
         Returns:
             Number of processes that were interrupted
         """
         loop = asyncio.get_running_loop()
         self._interrupting = True
-        self._interrupt_deadline = loop.time() + timeout
-        stopped_by = self._interrupt_deadline + TERMINATE_TIMEOUT + KILL_TIMEOUT
+        self._terminate_at = loop.time() + timeout
+        self._kill_at = self._terminate_at + TERMINATE_TIMEOUT
+        self._stopped_by = self._kill_at + KILL_TIMEOUT
 
         self._forget_finished_processes()
         if self._running_processes:
@@ -233,7 +251,7 @@ class JobExecutor:
             if self._creations:
                 creations = asyncio.ensure_future(self._no_creations.wait())
                 waiting.add(creations)
-            remaining = stopped_by - loop.time()
+            remaining = self._stopped_by - loop.time()
             if not waiting or remaining <= 0:
                 break
             await asyncio.wait(

@@ -122,7 +122,9 @@ The container exposes an unauthenticated `GET /health` endpoint for health check
 
 If Borgitory stops while a job is running (a container stop, restart, or image update), the job is paused: the running borg process is interrupted so it can save a checkpoint and release its repository lock, and the tasks left to run are recorded. Borg only checkpoints at the end of the file it is reading; if that takes more than 30 seconds (a large file), borg is stopped without a new checkpoint, still releasing its lock, and the resumed backup continues from its last checkpoint (borg writes one every 30 minutes). On the next start, Borgitory releases any lock the job left behind and resumes it as a new job that runs the remaining tasks (and the pre-job hooks again, if the job still has work to do). A resumed backup reuses the data the checkpoint already saved, so it does not start over.
 
-Docker gives a container 10 seconds to stop before killing it, which may not be enough for borg to save a checkpoint, especially to a remote repository. Give it more time with `stop_grace_period` in Compose or `--stop-timeout` with `docker run` (one minute is plenty). If the container is killed anyway, the job still resumes on the next start, from the last checkpoint borg saved.
+Docker gives a container 10 seconds to stop before killing it, which may not be enough for borg to save a checkpoint, especially to a remote repository. Give it more time with `stop_grace_period` in Compose or `--stop-timeout` with `docker run` (one minute is enough for Borgitory's own time limits). If the container is killed after the job's pause was saved (the first thing a stop does), the job still resumes on the next start, from the last checkpoint borg saved. If it is killed before that, the job is marked as failed on the next start; check the job history after a forced stop.
+
+If borg does not exit even when terminated, it is killed, and its repository lock stays in place until Borgitory breaks it on the next start.
 
 A job that already had a failed task, or that was interrupted by a crash rather than a stop, is not resumed; it is marked as failed and its repository lock is released.
 

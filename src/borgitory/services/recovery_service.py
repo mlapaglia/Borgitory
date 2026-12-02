@@ -123,6 +123,11 @@ class RecoveryService:
                 unlocked_repository_ids: set[int] = set()
                 for job in interrupted_jobs:
                     resumable = self._resumable_job(job)
+                    if resumable and await self._has_failed_task(db, job.id):
+                        # Its saved plan may predate the failure being recorded;
+                        # resuming would hide the failure
+                        logger.info(f"Not resuming job {job.id}: a task failed")
+                        resumable = None
                     if resumable:
                         # Closed out once its replacement job exists, so its
                         # remaining tasks are not lost if startup stops before that
@@ -223,6 +228,15 @@ class RecoveryService:
             logger.info(
                 f"  Task '{task.task_name}' marked as {TaskStatusEnum(task.status).value}"
             )
+
+    @staticmethod
+    async def _has_failed_task(db: AsyncSession, job_id: uuid.UUID) -> bool:
+        result = await db.execute(
+            select(JobTask.id)
+            .where(JobTask.job_id == job_id, JobTask.status == TaskStatusEnum.FAILED)
+            .limit(1)
+        )
+        return result.first() is not None
 
     def _resumable_job(self, job: Job) -> Optional[ResumableJob]:
         """The job to resume for a paused job record, if it can be resumed"""
