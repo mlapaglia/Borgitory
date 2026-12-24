@@ -1,0 +1,88 @@
+name: Dependabot weekly release
+
+on:
+  schedule:
+    # Wednesdays, leaving time for Monday's Dependabot PRs to pass CI and auto-merge.
+    - cron: '23 14 * * 3'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependabot-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'mlapaglia/Borgitory'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the tag and release
+      actions: write    # dispatch release.yml
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    # Cuts a patch release only when every commit on develop since the last
+    # stable release came from Dependabot. Anything else is left for a manual
+    # release.
+    - name: Create patch release and start the build
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+
+        latest=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
+          --limit 1 --json tagName --jq '.[0].tagName // empty')
+        if [ -z "$latest" ]; then
+          echo "No stable release found; nothing to do."
+          exit 0
+        fi
+
+        compare=$(gh api "repos/$REPO/compare/${latest}...develop")
+        status=$(jq -r '.status' <<< "$compare")
+        ahead=$(jq -r '.ahead_by' <<< "$compare")
+        listed=$(jq -r '.commits | length' <<< "$compare")
+        echo "develop is ${status} of ${latest} by ${ahead} commit(s)."
+
+        if [ "$status" != "ahead" ] || [ "$ahead" -eq 0 ]; then
+          echo "Nothing new since ${latest}; skipping."
+          exit 0
+        fi
+        if [ "$listed" -ne "$ahead" ]; then
+          echo "Too many commits to inspect; skipping. Release manually."
+          exit 0
+        fi
+
+        others=$(jq -r '[.commits[] | select(.author.login != "dependabot[bot]")] | length' <<< "$compare")
+        if [ "$others" -ne 0 ]; then
+          echo "${others} commit(s) since ${latest} are not from Dependabot:"
+          jq -r '.commits[] | select(.author.login != "dependabot[bot]")
+                 | "  \(.sha[0:7]) \(.commit.message | split("\n")[0])"' <<< "$compare"
+          echo "Skipping; release manually."
+          exit 0
+        fi
+
+        if ! [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+          echo "::error::Latest release tag ${latest} is not vMAJOR.MINOR.PATCH"
+          exit 1
+        fi
+        next="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+        target=$(jq -r '.commits[-1].sha' <<< "$compare")
+
+        if gh release view "$next" --repo "$REPO" >/dev/null 2>&1; then
+          echo "::error::Release ${next} already exists"
+          exit 1
+        fi
+
+        echo "Releasing ${next} at ${target}"
+        gh release create "$next" --repo "$REPO" --target "$target" \
+          --title "$next" --generate-notes --latest
+
+        # A release created with GITHUB_TOKEN doesn't fire the release event,
+        # so start the build explicitly.
+        gh workflow run release.yml --repo "$REPO" --ref "$next" \
+          -f tag="$next" -f prerelease=false
