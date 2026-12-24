@@ -3,6 +3,19 @@ name: Release
 on:
   release:
     types: [published]
+  # Releases created by the weekly Dependabot job use GITHUB_TOKEN, which can't
+  # trigger the release event, so that job dispatches this workflow instead.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build (e.g. v3.4.3); run the workflow from that same tag'
+        required: true
+        type: string
+      prerelease:
+        description: 'Publish as a prerelease (TestPyPI, alpha image tag)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.VERSION }}
+      tag: ${{ steps.version.outputs.TAG }}
+      prerelease: ${{ steps.version.outputs.PRERELEASE }}
 
     steps:
     - name: Harden the runner (Audit all outbound calls)
@@ -26,12 +41,39 @@ jobs:
     - name: Extract version
       id: version
       env:
-        TAG_NAME: ${{ github.event.release.tag_name }}
+        EVENT_NAME: ${{ github.event_name }}
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_PRERELEASE: ${{ inputs.prerelease }}
       run: |
-        VERSION=$TAG_NAME
-        VERSION=${VERSION#v}
-        echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
-        echo "Extracted version: ${VERSION}"
+        if [ "$EVENT_NAME" = "release" ]; then
+          TAG_NAME=$RELEASE_TAG
+          PRERELEASE=$RELEASE_PRERELEASE
+        else
+          TAG_NAME=$INPUT_TAG
+          PRERELEASE=$INPUT_PRERELEASE
+        fi
+        if ! [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          echo "::error::Invalid release tag: ${TAG_NAME}"
+          exit 1
+        fi
+        # Provenance records the commit of the ref the run started from, so a
+        # dispatched run must start from the tag it builds.
+        if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/tags/${TAG_NAME}" ]; then
+          echo "::error::Dispatch from refs/tags/${TAG_NAME} (\"Use workflow from\" > Tags), not ${GITHUB_REF}"
+          exit 1
+        fi
+        if [ "$PRERELEASE" != "true" ]; then
+          PRERELEASE=false
+        fi
+        VERSION=${TAG_NAME#v}
+        {
+          echo "VERSION=${VERSION}"
+          echo "TAG=${TAG_NAME}"
+          echo "PRERELEASE=${PRERELEASE}"
+        } >> "$GITHUB_OUTPUT"
+        echo "Extracted version: ${VERSION} (prerelease: ${PRERELEASE})"
 
   publish-python:
     runs-on: ubuntu-latest
@@ -50,6 +92,7 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       with:
+        ref: refs/tags/${{ needs.extract-version.outputs.tag }}
         fetch-depth: 2
         persist-credentials: false
 
@@ -82,13 +125,13 @@ jobs:
         subject-path: dist/*
 
     - name: Publish to PyPI
-      if: github.event.release.prerelease == false
+      if: needs.extract-version.outputs.prerelease == 'false'
       uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
       with:
         print-hash: true
 
     - name: Publish to TestPyPI
-      if: github.event.release.prerelease == true
+      if: needs.extract-version.outputs.prerelease == 'true'
       uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
       with:
         repository-url: https://test.pypi.org/legacy/
@@ -116,6 +159,7 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       with:
+        ref: refs/tags/${{ needs.extract-version.outputs.tag }}
         fetch-depth: 2
         persist-credentials: false
 
@@ -189,6 +233,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: refs/tags/${{ needs.extract-version.outputs.tag }}
           fetch-depth: 2
           persist-credentials: false
 
@@ -216,11 +261,11 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             # For stable releases: tag with version and latest
-            type=raw,value=${{ needs.extract-version.outputs.version }},enable=${{ github.event.release.prerelease == false }}
-            type=raw,value=latest,enable=${{ github.event.release.prerelease == false }}
+            type=raw,value=${{ needs.extract-version.outputs.version }},enable=${{ needs.extract-version.outputs.prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.extract-version.outputs.prerelease == 'false' }}
             # For prereleases: tag with exact version and alpha
-            type=raw,value=${{ needs.extract-version.outputs.version }},enable=${{ github.event.release.prerelease == true }}
-            type=raw,value=alpha,enable=${{ github.event.release.prerelease == true }}
+            type=raw,value=${{ needs.extract-version.outputs.version }},enable=${{ needs.extract-version.outputs.prerelease == 'true' }}
+            type=raw,value=alpha,enable=${{ needs.extract-version.outputs.prerelease == 'true' }}
 
       - name: Create manifest list and push
         working-directory: /tmp/digests

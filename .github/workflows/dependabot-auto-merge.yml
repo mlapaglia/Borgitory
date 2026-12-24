@@ -1,0 +1,34 @@
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+    branches: [ develop ]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    # Only Dependabot's own PRs in this repo; forks and other authors are skipped.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'mlapaglia/Borgitory'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      with:
+        egress-policy: audit
+
+    - name: Fetch Dependabot metadata
+      id: metadata
+      uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+    # Squash-merges once every required check in the develop ruleset passes.
+    # Major version bumps are left for manual review.
+    - name: Enable auto-merge
+      if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+      run: gh pr merge --auto --squash "$PR_URL"
+      env:
+        PR_URL: ${{ github.event.pull_request.html_url }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
