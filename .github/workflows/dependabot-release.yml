@@ -42,6 +42,21 @@ jobs:
           exit 0
         fi
 
+        dispatch() {
+          gh workflow run release.yml --repo "$REPO" --ref "$1" \
+            -f tag="$1" -f prerelease=false
+        }
+
+        # If an earlier run created the release but the dispatch failed, the
+        # release has no build yet. Start it now instead of comparing.
+        builds=$(gh run list --repo "$REPO" --workflow release.yml --branch "$latest" \
+          --limit 1 --json databaseId --jq 'length')
+        if [ "$builds" -eq 0 ]; then
+          echo "${latest} has no release.yml run; dispatching its build."
+          dispatch "$latest"
+          exit 0
+        fi
+
         compare=$(gh api "repos/$REPO/compare/${latest}...develop")
         status=$(jq -r '.status' <<< "$compare")
         ahead=$(jq -r '.ahead_by' <<< "$compare")
@@ -83,6 +98,6 @@ jobs:
           --title "$next" --generate-notes --latest
 
         # A release created with GITHUB_TOKEN doesn't fire the release event,
-        # so start the build explicitly.
-        gh workflow run release.yml --repo "$REPO" --ref "$next" \
-          -f tag="$next" -f prerelease=false
+        # so start the build explicitly. If this fails, rerunning this workflow
+        # retries it through the check above.
+        dispatch "$next"

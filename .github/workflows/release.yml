@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build (e.g. v3.4.3)'
+        description: 'Existing release tag to build (e.g. v3.4.3); run the workflow from that same tag'
         required: true
         type: string
       prerelease:
@@ -56,6 +56,12 @@ jobs:
         fi
         if ! [[ "$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
           echo "::error::Invalid release tag: ${TAG_NAME}"
+          exit 1
+        fi
+        # Provenance records the commit of the ref the run started from, so a
+        # dispatched run must start from the tag it builds.
+        if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" != "refs/tags/${TAG_NAME}" ]; then
+          echo "::error::Dispatch from refs/tags/${TAG_NAME} (\"Use workflow from\" > Tags), not ${GITHUB_REF}"
           exit 1
         fi
         if [ "$PRERELEASE" != "true" ]; then
