@@ -154,6 +154,7 @@ Remote repositories need an SSH client (`ssh`) on the machine running borg. The 
 When creating or importing a repository, enter an `ssh://` URL as the path:
 
 - BorgBase: `ssh://abcd1234@abcd1234.repo.borgbase.com/./repo`
+- [ServerCrate](https://servercrate.net/borg-backup-hosting/): `ssh://ACCOUNT@borg.servercrate.net/./repo` (the backup key is append-only)
 - Hetzner Storage Box: `ssh://u123456@u123456.your-storagebox.de:23/./backups/repo` (set **Remote Borg Path** to `borg-1.4`)
 - Your own server: `ssh://borg@nas.example.com/./borg/repo` (`/./` means relative to the user's home directory)
 
